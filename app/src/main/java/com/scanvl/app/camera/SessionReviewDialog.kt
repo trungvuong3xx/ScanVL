@@ -29,18 +29,13 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Check
-import androidx.compose.material.icons.filled.Crop
-import androidx.compose.material.icons.filled.DeleteOutline
-import androidx.compose.material.icons.filled.Image
-import androidx.compose.material.icons.filled.PictureAsPdf
-import androidx.compose.material.icons.filled.Rotate90DegreesCw
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
-import androidx.compose.material3.FilledTonalIconButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
@@ -52,6 +47,7 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -59,18 +55,21 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import coil.compose.AsyncImage
+import coil.request.ImageRequest
+import com.scanvl.app.R
 import com.scanvl.app.data.CapturedPhoto
 import com.scanvl.app.data.DocumentFilter
 import kotlinx.coroutines.launch
-import java.io.File
 
 /**
- * Màn hình xem lại, sửa (xoay 90°, cắt viền, đổi bộ lọc màu) hoặc xóa các ảnh vừa chụp trong phiên scan.
+ * Màn hình xem lại, sửa (xoay 90°, cắt viền, đổi bộ lọc không phá hủy) hoặc xóa ảnh vừa chụp.
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -83,14 +82,14 @@ fun SessionReviewDialog(
     onApplyFilter: (Int, DocumentFilter) -> Unit,
     onDelete: (Int) -> Unit,
     onFinish: () -> Unit,
-    onSendPdf: (() -> Unit)? = null,
-    onSendImages: (() -> Unit)? = null
+    onSendPdf: (() -> Unit)? = null
 ) {
     if (photos.isEmpty()) {
         onDismiss()
         return
     }
 
+    val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val pagerState = rememberPagerState(
         initialPage = initialIndex.coerceIn(0, photos.size - 1)
@@ -120,7 +119,6 @@ fun SessionReviewDialog(
                     .statusBarsPadding()
                     .navigationBarsPadding()
             ) {
-                // TopBar
                 TopAppBar(
                     title = {
                         Text(
@@ -148,9 +146,14 @@ fun SessionReviewDialog(
                                     containerColor = Color(0x3300BFA5),
                                     contentColor = Color(0xFF00BFA5)
                                 ),
+                                contentPadding = PaddingValues(horizontal = 10.dp),
                                 modifier = Modifier.padding(end = 4.dp)
                             ) {
-                                Icon(Icons.Default.PictureAsPdf, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Icon(
+                                    painter = painterResource(R.drawable.ic_pdf),
+                                    contentDescription = null,
+                                    modifier = Modifier.size(18.dp)
+                                )
                                 Spacer(Modifier.width(4.dp))
                                 Text("Gửi PDF")
                             }
@@ -159,9 +162,10 @@ fun SessionReviewDialog(
                             onClick = onFinish,
                             colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF00BFA5)),
                             shape = RoundedCornerShape(12.dp),
+                            contentPadding = PaddingValues(horizontal = 12.dp),
                             modifier = Modifier.padding(end = 8.dp)
                         ) {
-                            Icon(Icons.Default.Check, contentDescription = null, tint = Color.White)
+                            Icon(Icons.Default.Check, contentDescription = null, tint = Color.White, modifier = Modifier.size(18.dp))
                             Spacer(Modifier.width(4.dp))
                             Text("Xong", color = Color.White, fontWeight = FontWeight.Bold)
                         }
@@ -169,7 +173,7 @@ fun SessionReviewDialog(
                     colors = TopAppBarDefaults.topAppBarColors(containerColor = Color(0xFF1E1E1E))
                 )
 
-                // Vùng xem ảnh lớn
+                // Vùng xem ảnh lớn (bust Coil cache theo id + revision để luôn hiển thị ảnh mới nhất)
                 BoxWithConstraints(
                     modifier = Modifier
                         .weight(1f)
@@ -181,12 +185,22 @@ fun SessionReviewDialog(
                     val fitRotated = minOf(maxWidth, maxHeight) / maxOf(maxWidth, maxHeight)
                     HorizontalPager(
                         state = pagerState,
+                        key = { idx -> photos.getOrNull(idx)?.id ?: idx },
                         modifier = Modifier.fillMaxSize()
                     ) { pageIdx ->
                         val item = photos.getOrNull(pageIdx) ?: return@HorizontalPager
+                        val cacheKey = "${item.id}_${item.revision}"
+                        val imageReq = remember(item.file.absolutePath, cacheKey) {
+                            ImageRequest.Builder(context)
+                                .data(item.file)
+                                .memoryCacheKey(cacheKey)
+                                .diskCacheKey(cacheKey)
+                                .crossfade(false)
+                                .build()
+                        }
                         Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                             AsyncImage(
-                                model = item.file,
+                                model = imageReq,
                                 contentDescription = "Ảnh ${pageIdx + 1}",
                                 contentScale = ContentScale.Fit,
                                 modifier = Modifier
@@ -198,11 +212,30 @@ fun SessionReviewDialog(
                                         scaleY = s
                                     }
                             )
+                            if (item.isProcessing) {
+                                Surface(
+                                    shape = RoundedCornerShape(12.dp),
+                                    color = Color.Black.copy(alpha = 0.7f)
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        CircularProgressIndicator(
+                                            color = Color(0xFF00BFA5),
+                                            strokeWidth = 2.dp,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                        Spacer(Modifier.width(8.dp))
+                                        Text("Đang xử lý…", color = Color.White, style = MaterialTheme.typography.labelMedium)
+                                    }
+                                }
+                            }
                         }
                     }
                 }
 
-                // Hàng chọn Bộ Lọc Màu tăng cường văn bản
+                // Hàng chọn Bộ Lọc Màu (không phá hủy ảnh gốc)
                 if (currentPhoto != null) {
                     Row(
                         modifier = Modifier
@@ -229,7 +262,7 @@ fun SessionReviewDialog(
                     }
                 }
 
-                // Thanh nút hành động nhanh cho trang đang chọn: Xoay 90°, Cắt viền & Xóa
+                // Thanh hành động nhanh: Xoay 90°, Cắt viền & Xóa
                 if (currentPhoto != null) {
                     Row(
                         modifier = Modifier
@@ -242,16 +275,17 @@ fun SessionReviewDialog(
                             onClick = { onRotate(currentIndex) },
                             shape = RoundedCornerShape(12.dp)
                         ) {
-                            Icon(Icons.Default.Rotate90DegreesCw, contentDescription = null)
+                            Icon(painter = painterResource(R.drawable.ic_rotate_right), contentDescription = null, modifier = Modifier.size(18.dp))
                             Spacer(Modifier.width(4.dp))
                             Text("Xoay")
                         }
 
                         FilledTonalButton(
                             onClick = { onCrop(currentIndex) },
+                            enabled = !currentPhoto.isProcessing,
                             shape = RoundedCornerShape(12.dp)
                         ) {
-                            Icon(Icons.Default.Crop, contentDescription = null)
+                            Icon(painter = painterResource(R.drawable.ic_crop), contentDescription = null, modifier = Modifier.size(18.dp))
                             Spacer(Modifier.width(4.dp))
                             Text("Cắt viền")
                         }
@@ -264,25 +298,33 @@ fun SessionReviewDialog(
                                 contentColor = Color(0xFFFF5252)
                             )
                         ) {
-                            Icon(Icons.Default.DeleteOutline, contentDescription = null)
+                            Icon(painter = painterResource(R.drawable.ic_delete), contentDescription = null, modifier = Modifier.size(18.dp))
                             Spacer(Modifier.width(4.dp))
                             Text("Xóa")
                         }
                     }
                 }
 
-                // Dải Thumbnail ảnh nhỏ phía dưới
+                // Dải Thumbnail ngang phía dưới
                 LazyRow(
                     state = stripListState,
                     contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(90.dp)
+                        .height(86.dp)
                 ) {
-                    itemsIndexed(photos) { idx, item ->
+                    itemsIndexed(photos, key = { _, item -> item.id }) { idx, item ->
                         val isSelected = idx == currentIndex
-                        val borderColor = if (isSelected) Color(0xFF00BFA5) else Color.Transparent
+                        val cacheKey = "t_${item.id}_${item.revision}"
+                        val thumbReq = remember(item.file.absolutePath, cacheKey) {
+                            ImageRequest.Builder(context)
+                                .data(item.file)
+                                .memoryCacheKey(cacheKey)
+                                .diskCacheKey(cacheKey)
+                                .crossfade(false)
+                                .build()
+                        }
 
                         Card(
                             shape = RoundedCornerShape(8.dp),
@@ -293,7 +335,7 @@ fun SessionReviewDialog(
                                 .aspectRatio(0.75f)
                                 .clip(RoundedCornerShape(8.dp))
                                 .clickable {
-                                    scope.launch { pagerState.animateScrollToPage(idx) }
+                                    scope.launch { pagerState.scrollToPage(idx) }
                                 }
                         ) {
                             Box(
@@ -302,14 +344,12 @@ fun SessionReviewDialog(
                                     .background(if (isSelected) Color(0x3300BFA5) else Color.Transparent)
                             ) {
                                 AsyncImage(
-                                    model = item.file,
+                                    model = thumbReq,
                                     contentDescription = null,
                                     contentScale = ContentScale.Crop,
                                     modifier = Modifier
                                         .fillMaxSize()
-                                        .graphicsLayer {
-                                            rotationZ = item.rotation.toFloat()
-                                        }
+                                        .graphicsLayer { rotationZ = item.rotation.toFloat() }
                                 )
                                 Surface(
                                     shape = CircleShape,

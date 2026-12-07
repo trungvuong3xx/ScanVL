@@ -4,10 +4,11 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Matrix
-import android.net.Uri
+import android.os.SystemClock
 import androidx.core.util.AtomicFile
 import com.scanvl.app.pdf.FastPdfWriter
 import com.scanvl.app.pdf.JpegInfo
+import com.scanvl.app.util.PerfMetrics
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -20,9 +21,10 @@ import java.io.FileOutputStream
 import java.util.UUID
 
 /**
- * Lưu trữ tài liệu trong bộ nhớ riêng của app (Scoped Storage, không cần quyền):
+ * Lưu trữ tài liệu 100% offline trong bộ nhớ riêng của app (Scoped Storage, không cần quyền):
  *   files/docs/<docId>/<pageId>.jpg   ảnh từng trang
  *   files/docs_index.json             danh sách tài liệu (ghi nguyên tử, không hỏng khi tắt đột ngột)
+ *   cache/scan_session/               ảnh tạm trong phiên camera (tự dọn sau khi lưu hoặc hủy)
  *   cache/share/<thời gian>/          file PDF / ảnh tạm để gửi
  */
 class DocumentStore(context: Context) {
@@ -30,6 +32,7 @@ class DocumentStore(context: Context) {
     private val appContext = context.applicationContext
     private val docsRoot = File(appContext.filesDir, "docs")
     private val shareRoot = File(appContext.cacheDir, "share")
+    private val sessionRoot = File(appContext.cacheDir, SESSION_CACHE_DIR)
     private val indexFile = AtomicFile(File(appContext.filesDir, "docs_index.json"))
     private val prefs = appContext.getSharedPreferences("scanvl_prefs", Context.MODE_PRIVATE)
 
@@ -43,6 +46,8 @@ class DocumentStore(context: Context) {
     )
 
     fun pageFile(docId: String, page: ScanPage): File = File(File(docsRoot, docId), page.fileName)
+
+    fun sessionCacheDir(): File = sessionRoot.apply { if (!exists()) mkdirs() }
 
     // ---------------------------------------------------------------------
     // Tùy chọn người dùng (Mở thẳng camera, mức nén, âm thanh, tự cắt)
@@ -62,6 +67,10 @@ class DocumentStore(context: Context) {
     var isAutoSnapLevelEnabled: Boolean
         get() = prefs.getBoolean(KEY_AUTO_SNAP_LEVEL, false)
         set(value) = prefs.edit().putBoolean(KEY_AUTO_SNAP_LEVEL, value).apply()
+
+    var showLevelIndicator: Boolean
+        get() = prefs.getBoolean(KEY_SHOW_LEVEL, true)
+        set(value) = prefs.edit().putBoolean(KEY_SHOW_LEVEL, value).apply()
 
     var defaultFilter: DocumentFilter
         get() = prefs.getString(KEY_DEFAULT_FILTER, null)?.let { name ->
@@ -142,7 +151,7 @@ class DocumentStore(context: Context) {
     }
 
     // ---------------------------------------------------------------------
-    // Nhập ảnh từ Camera tùy biến hoặc ML Kit
+    // Nhập ảnh từ phiên Camera vào thư mục tài liệu chính thức
     // ---------------------------------------------------------------------
     suspend fun importCapturedPhotos(docId: String, photos: List<CapturedPhoto>): List<ScanPage> = coroutineScope {
         val dir = File(docsRoot, docId).apply { mkdirs() }
@@ -150,34 +159,29 @@ class DocumentStore(context: Context) {
             async(imageDispatcher) {
                 val pageId = UUID.randomUUID().toString().substring(0, 12)
                 val dest = File(dir, "$pageId.jpg")
-                if (importOne(Uri.fromFile(photo.file), dest)) {
-                    // Dọn dẹp file tạm trong cache
-                    photo.file.delete()
+                val source = if (photo.file.exists()) photo.file else photo.rawFile
+                if (importFile(source, dest)) {
+                    // Dọn dẹp triệt để cả ảnh tạm hiển thị lẫn ảnh gốc tạm trong scan_session
+                    if (photo.file.exists()) photo.file.delete()
+                    if (photo.rawFile.absolutePath != photo.file.absolutePath && photo.rawFile.exists()) {
+                        photo.rawFile.delete()
+                    }
                     ScanPage(id = pageId, fileName = dest.name, rotation = photo.rotation)
                 } else null
             }
         }.awaitAll().filterNotNull()
     }
 
-    suspend fun importPages(docId: String, uris: List<Uri>): List<ScanPage> = coroutineScope {
-        val dir = File(docsRoot, docId).apply { mkdirs() }
-        uris.map { uri ->
-            async(imageDispatcher) {
-                val pageId = UUID.randomUUID().toString().substring(0, 12)
-                val dest = File(dir, "$pageId.jpg")
-                if (importOne(uri, dest)) ScanPage(id = pageId, fileName = dest.name) else null
-            }
-        }.awaitAll().filterNotNull()
-    }
-
-    private fun importOne(uri: Uri, dest: File): Boolean {
+    private fun importFile(src: File, dest: File): Boolean {
+        if (!src.exists()) return false
         return try {
-            val path = uri.path
-            val moved = uri.scheme == "file" && path != null && File(path).renameTo(dest)
+            val moved = src.renameTo(dest)
             if (!moved) {
-                appContext.contentResolver.openInputStream(uri)?.use { input ->
-                    FileOutputStream(dest).use { output -> input.copyTo(output, 64 * 1024) }
-                } ?: return false
+                src.inputStream().buffered(64 * 1024).use { input ->
+                    FileOutputStream(dest).buffered(64 * 1024).use { output ->
+                        input.copyTo(output, 64 * 1024)
+                    }
+                }
             }
 
             // Giới hạn ảnh lưu gốc ở mức HIGH (2560px) để vừa nét vừa không phình bộ nhớ
@@ -205,6 +209,7 @@ class DocumentStore(context: Context) {
     }
 
     suspend fun exportPdf(doc: ScanDoc, quality: ExportQuality): File? = withContext(Dispatchers.IO) {
+        val startMs = SystemClock.elapsedRealtime()
         val dir = newShareDir()
         val file = File(dir, safeFileName(doc.title) + ".pdf")
 
@@ -214,7 +219,6 @@ class DocumentStore(context: Context) {
                 async(imageDispatcher) {
                     val src = pageFile(doc.id, page)
                     if (quality == ExportQuality.HIGH) {
-                        // Mức Cao: nhúng thẳng byte JPEG gốc, không giải mã lại (~14ms cho 10 trang)
                         FastPdfWriter.PageInput(src, page.rotation)
                     } else {
                         val info = JpegInfo.read(src)
@@ -237,9 +241,16 @@ class DocumentStore(context: Context) {
         }
 
         val written = FastPdfWriter.write(file, inputs)
-        // Xóa các file JPEG trung gian nếu có
         dir.listFiles()?.forEach { if (it.name.startsWith("_p")) it.delete() }
-        if (written > 0) file else null
+        if (written > 0) {
+            PerfMetrics.logPdfExport(
+                pages = written,
+                ms = SystemClock.elapsedRealtime() - startMs,
+                sizeBytes = file.length(),
+                qualityName = quality.name
+            )
+            file
+        } else null
     }
 
     suspend fun exportImages(doc: ScanDoc, quality: ExportQuality): List<File> = withContext(Dispatchers.IO) {
@@ -318,7 +329,7 @@ class DocumentStore(context: Context) {
     }
 
     // ---------------------------------------------------------------------
-    // Dọn file mồ côi (trang/tài liệu đã xóa vĩnh viễn) – chạy nền lúc khởi động
+    // Dọn file mồ côi & cache phiên chụp cũ – chạy nền lúc khởi động
     // ---------------------------------------------------------------------
     suspend fun sweepOrphans(docs: List<ScanDoc>, startedAt: Long) = withContext(Dispatchers.IO) {
         val byId = docs.associateBy { it.id }
@@ -334,28 +345,32 @@ class DocumentStore(context: Context) {
             }
         }
         shareRoot.listFiles()?.forEach { if (it.lastModified() < startedAt) it.deleteRecursively() }
+        sessionRoot.listFiles()?.forEach { if (it.lastModified() < startedAt) it.delete() }
+        // Dọn luôn thư mục legacy nếu tồn tại từ bản cũ
+        File(appContext.cacheDir, "camera_session").takeIf { it.exists() }?.deleteRecursively()
     }
 
     suspend fun deleteDocFiles(docId: String) = withContext(Dispatchers.IO) {
         File(docsRoot, docId).deleteRecursively()
     }
 
-    suspend fun cleanSessionCache(context: Context) = withContext(Dispatchers.IO) {
+    suspend fun cleanSessionCache() = withContext(Dispatchers.IO) {
         try {
-            val sessionDir = File(context.cacheDir, "camera_session")
-            if (sessionDir.exists()) {
-                sessionDir.listFiles()?.forEach { it.delete() }
+            if (sessionRoot.exists()) {
+                sessionRoot.listFiles()?.forEach { it.delete() }
             }
         } catch (_: Exception) {}
     }
 
     companion object {
+        const val SESSION_CACHE_DIR = "scan_session"
         const val TRASH_RETENTION_DAYS = 30
         const val TRASH_RETENTION_MS = TRASH_RETENTION_DAYS * 24L * 3600L * 1000L
         private const val KEY_AUTO_CAMERA = "auto_launch_camera"
         private const val KEY_SHUTTER_SOUND = "shutter_sound_enabled"
         private const val KEY_AUTO_CROP = "auto_crop_enabled"
         private const val KEY_AUTO_SNAP_LEVEL = "auto_snap_level"
+        private const val KEY_SHOW_LEVEL = "show_level_indicator"
         private const val KEY_DEFAULT_FILTER = "default_filter"
         private const val KEY_QUALITY = "export_quality"
 

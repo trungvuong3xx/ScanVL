@@ -84,12 +84,13 @@ dependencies {
     implementation("androidx.camera:camera-lifecycle:$cameraXVersion")
     implementation("androidx.camera:camera-view:$cameraXVersion")
 
-    // Google Play Services ML Kit Document Scanner (Chính thức từ Google)
-    implementation("com.google.android.gms:play-services-mlkit-document-scanner:16.0.0")
+    // Đọc EXIF orientation chuẩn khi xử lý ảnh chụp trên mọi dòng máy
+    implementation("androidx.exifinterface:exifinterface:1.3.7")
 
     // AndroidX Core & Lifecycle
     implementation("androidx.core:core-ktx:1.13.1")
     implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.7")
+    implementation("androidx.lifecycle:lifecycle-runtime-compose:2.8.7")
     implementation("androidx.lifecycle:lifecycle-viewmodel-compose:2.8.7")
     implementation("androidx.activity:activity-compose:1.9.3")
 
@@ -98,9 +99,8 @@ dependencies {
     implementation(composeBom)
     implementation("androidx.compose.ui:ui")
     implementation("androidx.compose.ui:ui-graphics")
-    implementation("androidx.compose.ui:ui-tooling-preview")
     implementation("androidx.compose.material3:material3")
-    implementation("androidx.compose.material:material-icons-extended")
+    implementation("androidx.compose.material:material-icons-core")
 
     // Coil: thumbnail tự giải mã đúng kích thước hiển thị
     implementation("io.coil-kt:coil-compose:2.7.0")
@@ -114,11 +114,12 @@ dependencies {
     // Cài sẵn Baseline Profile của Compose khi sideload APK -> mở app & cuộn mượt ngay lần đầu
     implementation("androidx.profileinstaller:profileinstaller:1.4.1")
 
-    // Unit test: kiểm chứng PDF hợp lệ + tốc độ
+    // Unit test: kiểm chứng PDF hợp lệ + nhận diện tài liệu + tốc độ
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.apache.pdfbox:pdfbox:2.0.32")
 
     // Debugging Compose Tooling
     debugImplementation("androidx.compose.ui:ui-tooling")
+    debugImplementation("androidx.compose.ui:ui-tooling-preview")
     debugImplementation("androidx.compose.ui:ui-test-manifest")
 }

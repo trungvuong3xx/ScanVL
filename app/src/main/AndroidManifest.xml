@@ -1,8 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
-    <!-- Quyền truy cập mạng để Google Play Services tải cập nhật module ML Kit nếu cần -->
-    <uses-permission android:name="android.permission.INTERNET" />
+    <!-- 100% offline: chỉ yêu cầu quyền Camera -->
     <uses-permission android:name="android.permission.CAMERA" />
     <uses-feature android:name="android.hardware.camera.any" />
 

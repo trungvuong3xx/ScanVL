@@ -21,13 +21,14 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout. width
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
@@ -37,21 +38,8 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
-import androidx.compose.material.icons.automirrored.filled.Redo
-import androidx.compose.material.icons.automirrored.filled.Undo
-import androidx.compose.material.icons.filled.AddAPhoto
-import androidx.compose.material.icons.filled.CameraAlt
 import androidx.compose.material.icons.filled.Close
-import androidx.compose.material.icons.filled.DeleteForever
-import androidx.compose.material.icons.filled.DeleteOutline
-import androidx.compose.material.icons.filled.Description
-import androidx.compose.material.icons.filled.DocumentScanner
 import androidx.compose.material.icons.filled.Edit
-import androidx.compose.material.icons.filled.Folder
-import androidx.compose.material.icons.filled.Image
-import androidx.compose.material.icons.filled.PictureAsPdf
-import androidx.compose.material.icons.filled.RestoreFromTrash
-import androidx.compose.material.icons.filled.Rotate90DegreesCw
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Badge
@@ -97,6 +85,7 @@ import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
@@ -107,9 +96,9 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
 import com.scanvl.app.AppViewModel
-import com.scanvl.app.ScanMode
+import com.scanvl.app.R
 import com.scanvl.app.camera.CameraScannerScreen
-import com.scanvl.app.camera.CameraScanTab
+import com.scanvl.app.data.CameraScanTab
 import com.scanvl.app.data.DocumentStore
 import com.scanvl.app.data.ExportQuality
 import com.scanvl.app.data.QuickSendAction
@@ -126,44 +115,32 @@ import kotlin.math.ceil
 
 private enum class HomeTab { DOCS, TRASH }
 
-data class CameraSession(val tab: CameraScanTab, val targetDocId: String? = null)
-
 // =====================================================================
 // Gốc ứng dụng: Luồng 3 bước (Scan → Xem lại/chỉnh nhanh → Gửi)
 // =====================================================================
 @Composable
 fun ScanVLApp(
     vm: AppViewModel,
-    onScan: (ScanMode, String?) -> Unit = { _, _ -> },
     onSendPdf: (String) -> Unit,
     onSendImages: (String) -> Unit
 ) {
     val snackbar = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
     var renameTarget by remember { mutableStateOf<ScanDoc?>(null) }
-    var cameraSession by remember {
-        mutableStateOf(if (vm.autoLaunchCamera) CameraSession(CameraScanTab.BATCH, null) else null)
-    }
 
-    if (cameraSession != null) {
-        BackHandler {
-            cameraSession = null
-            vm.cleanSessionCache()
-        }
+    val activeSession = vm.cameraSession
+    if (activeSession != null) {
+        BackHandler { vm.closeCameraAndDiscard() }
         CameraScannerScreen(
-            initialTab = cameraSession!!.tab,
-            onClose = {
-                cameraSession = null
-                vm.cleanSessionCache()
-            },
-            onFinishScan = { photos, action ->
-                val targetId = cameraSession?.targetDocId
-                cameraSession = null
-                vm.importCapturedPhotos(photos, targetId) { newDocId ->
-                    when (action) {
+            vm = vm,
+            initialTab = activeSession.tab,
+            onClose = { vm.closeCameraAndDiscard() },
+            onFinishAndSend = { action, onlyPhotoId ->
+                vm.finishCameraSession(action = action, onlyPhotoId = onlyPhotoId) { newDocId, doneAction ->
+                    when (doneAction) {
                         QuickSendAction.SEND_PDF -> onSendPdf(newDocId)
                         QuickSendAction.SEND_IMAGES -> onSendImages(newDocId)
-                        QuickSendAction.NONE -> { /* mở tài liệu bình thường */ }
+                        QuickSendAction.NONE -> Unit
                     }
                 }
             }
@@ -190,8 +167,8 @@ fun ScanVLApp(
         HomeScreen(
             vm = vm,
             snackbar = snackbar,
-            onScanSingle = { cameraSession = CameraSession(CameraScanTab.SINGLE, null) },
-            onScanBatch = { cameraSession = CameraSession(CameraScanTab.BATCH, null) },
+            onScanSingle = { vm.openCamera(CameraScanTab.SINGLE, null) },
+            onScanBatch = { vm.openCamera(CameraScanTab.BATCH, null) },
             onOpen = { vm.selectDoc(it.id) },
             onRename = { renameTarget = it },
             onTrash = { doc ->
@@ -218,7 +195,7 @@ fun ScanVLApp(
             onUndo = { vm.undo() },
             onRedo = { vm.redo() },
             onQualityChange = { vm.updateQuality(it) },
-            onAddPages = { cameraSession = CameraSession(CameraScanTab.BATCH, openDoc.id) },
+            onAddPages = { vm.openCamera(CameraScanTab.BATCH, openDoc.id) },
             onTrashDoc = {
                 vm.moveToTrash(openDoc.id)?.let { trashed ->
                     showUndo("Đã chuyển \"${trashed.title}\" vào Thùng rác") {
@@ -251,10 +228,9 @@ fun ScanVLApp(
 }
 
 // =====================================================================
-// MÀN HÌNH TÀI LIỆU & THÙNG RÁC 30 NGÀY
-// Lưới thẻ thumbnail lớn, tìm kiếm tức thì, thanh điều hướng dưới với cụm nút Scan ở giữa
+// MÀN HÌNH TÀI LIỆU & THÙNG RÁC 30 NGÀY (TỐI GIẢN, THOÁNG ĐÃNG)
 // =====================================================================
-@OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun HomeScreen(
     vm: AppViewModel,
@@ -268,6 +244,9 @@ private fun HomeScreen(
     onSendImages: (ScanDoc) -> Unit
 ) {
     var tab by remember { mutableStateOf(HomeTab.DOCS) }
+    var searchOpen by remember { mutableStateOf(false) }
+    val dateFormat = remember { SimpleDateFormat("dd/MM HH:mm", Locale.getDefault()) }
+
     val activeDocs = remember(vm.docs, vm.searchQuery) {
         val q = vm.searchQuery.trim()
         vm.docs.filter { !it.isInTrash && (q.isEmpty() || it.title.contains(q, ignoreCase = true)) }
@@ -285,22 +264,40 @@ private fun HomeScreen(
                 },
                 actions = {
                     if (tab == HomeTab.DOCS) {
+                        IconButton(onClick = {
+                            if (searchOpen) {
+                                vm.searchQuery = ""
+                                searchOpen = false
+                            } else {
+                                searchOpen = true
+                            }
+                        }) {
+                            Icon(
+                                if (searchOpen) Icons.Default.Close else Icons.Default.Search,
+                                contentDescription = "Tìm tài liệu"
+                            )
+                        }
                         FilterChip(
                             selected = vm.autoLaunchCamera,
                             onClick = { vm.toggleAutoLaunchCamera() },
-                            label = { Text("Vào thẳng Cam") },
+                            label = { Text("Mở thẳng Cam", style = MaterialTheme.typography.labelSmall) },
                             leadingIcon = {
                                 Icon(
-                                    Icons.Default.CameraAlt,
+                                    painter = painterResource(R.drawable.ic_camera),
                                     contentDescription = null,
-                                    modifier = Modifier.size(16.dp)
+                                    modifier = Modifier.size(15.dp)
                                 )
                             },
-                            modifier = Modifier.padding(end = 12.dp)
+                            modifier = Modifier.padding(end = 10.dp)
                         )
                     } else if (trashDocs.isNotEmpty()) {
                         TextButton(onClick = { vm.emptyTrash() }) {
-                            Icon(Icons.Default.DeleteForever, contentDescription = null, tint = MaterialTheme.colorScheme.error)
+                            Icon(
+                                painter = painterResource(R.drawable.ic_delete_forever),
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.error,
+                                modifier = Modifier.size(18.dp)
+                            )
                             Spacer(Modifier.width(4.dp))
                             Text("Dọn sạch", color = MaterialTheme.colorScheme.error)
                         }
@@ -323,13 +320,26 @@ private fun HomeScreen(
             BusyBar(vm.busy)
 
             if (tab == HomeTab.DOCS) {
-                // Thanh tìm kiếm + chọn nhanh mức nén mặc định
-                SearchAndQualityHeader(
-                    query = vm.searchQuery,
-                    onQueryChange = { vm.searchQuery = it },
-                    quality = vm.exportQuality,
-                    onQualityChange = { vm.updateQuality(it) }
-                )
+                if (searchOpen || vm.searchQuery.isNotEmpty()) {
+                    OutlinedTextField(
+                        value = vm.searchQuery,
+                        onValueChange = { vm.searchQuery = it },
+                        placeholder = { Text("Tìm tài liệu…") },
+                        leadingIcon = { Icon(Icons.Default.Search, contentDescription = null) },
+                        trailingIcon = {
+                            if (vm.searchQuery.isNotEmpty()) {
+                                IconButton(onClick = { vm.searchQuery = "" }) {
+                                    Icon(Icons.Default.Close, contentDescription = "Xóa tìm kiếm")
+                                }
+                            }
+                        },
+                        singleLine = true,
+                        shape = RoundedCornerShape(16.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp, vertical = 4.dp)
+                    )
+                }
 
                 when {
                     !vm.loaded -> Unit
@@ -345,10 +355,15 @@ private fun HomeScreen(
                         modifier = Modifier.fillMaxSize()
                     ) {
                         items(activeDocs, key = { it.id }) { doc ->
+                            val firstPage = doc.pages.firstOrNull()
+                            val thumbFile = remember(doc.id, firstPage?.fileName) {
+                                firstPage?.let { vm.store.pageFile(doc.id, it) }
+                            }
                             DocGridCard(
                                 doc = doc,
-                                thumbFile = doc.pages.firstOrNull()?.let { vm.store.pageFile(doc.id, it) },
-                                thumbRotation = doc.pages.firstOrNull()?.rotation ?: 0,
+                                formattedDate = remember(doc.createdAt) { dateFormat.format(Date(doc.createdAt)) },
+                                thumbFile = thumbFile,
+                                thumbRotation = firstPage?.rotation ?: 0,
                                 onOpen = { onOpen(doc) },
                                 onRename = { onRename(doc) },
                                 onTrash = { onTrash(doc) },
@@ -370,39 +385,11 @@ private fun HomeScreen(
     }
 }
 
-@Composable
-private fun SearchAndQualityHeader(
-    query: String,
-    onQueryChange: (String) -> Unit,
-    quality: ExportQuality,
-    onQualityChange: (ExportQuality) -> Unit
-) {
-    Column(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 4.dp)) {
-        OutlinedTextField(
-            value = query,
-            onValueChange = onQueryChange,
-            placeholder = { Text("Tìm tài liệu…") },
-            leadingIcon = { Icon(Icons.Default.Search, contentDescription = null) },
-            trailingIcon = {
-                if (query.isNotEmpty()) {
-                    IconButton(onClick = { onQueryChange("") }) {
-                        Icon(Icons.Default.Close, contentDescription = "Xóa tìm kiếm")
-                    }
-                }
-            },
-            singleLine = true,
-            shape = RoundedCornerShape(16.dp),
-            modifier = Modifier.fillMaxWidth()
-        )
-        Spacer(Modifier.height(6.dp))
-        QualitySelectorRow(quality = quality, onQualityChange = onQualityChange)
-    }
-}
-
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun DocGridCard(
     doc: ScanDoc,
+    formattedDate: String,
     thumbFile: File?,
     thumbRotation: Int,
     onOpen: () -> Unit,
@@ -411,8 +398,6 @@ private fun DocGridCard(
     onSendPdf: () -> Unit,
     onSendImages: () -> Unit
 ) {
-    val dateFormat = remember { SimpleDateFormat("dd/MM HH:mm", Locale.getDefault()) }
-
     Card(
         shape = RoundedCornerShape(20.dp),
         elevation = CardDefaults.cardElevation(defaultElevation = 2.dp),
@@ -422,7 +407,6 @@ private fun DocGridCard(
             .combinedClickable(onClick = onOpen, onLongClick = onRename)
     ) {
         Column {
-            // Thumbnail lớn + badge số trang
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -448,7 +432,6 @@ private fun DocGridCard(
                 }
             }
 
-            // Tên tài liệu (chạm để đổi tên nhanh)
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -465,7 +448,7 @@ private fun DocGridCard(
                         overflow = TextOverflow.Ellipsis
                     )
                     Text(
-                        dateFormat.format(Date(doc.createdAt)),
+                        formattedDate,
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -478,7 +461,6 @@ private fun DocGridCard(
                 )
             }
 
-            // Hàng nút 1 chạm: Gửi PDF / Gửi Ảnh / Xóa vào Thùng rác
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -490,7 +472,7 @@ private fun DocGridCard(
                     onClick = onSendPdf,
                     contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)
                 ) {
-                    Icon(Icons.Default.PictureAsPdf, contentDescription = "Gửi PDF", modifier = Modifier.size(18.dp))
+                    Icon(painter = painterResource(R.drawable.ic_pdf), contentDescription = "Gửi PDF", modifier = Modifier.size(18.dp))
                     Spacer(Modifier.width(4.dp))
                     Text("PDF")
                 }
@@ -498,13 +480,13 @@ private fun DocGridCard(
                     onClick = onSendImages,
                     contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)
                 ) {
-                    Icon(Icons.Default.Image, contentDescription = "Gửi Ảnh", modifier = Modifier.size(18.dp))
+                    Icon(painter = painterResource(R.drawable.ic_image), contentDescription = "Gửi Ảnh", modifier = Modifier.size(18.dp))
                     Spacer(Modifier.width(4.dp))
                     Text("Ảnh")
                 }
                 IconButton(onClick = onTrash, modifier = Modifier.size(34.dp)) {
                     Icon(
-                        Icons.Default.DeleteOutline,
+                        painter = painterResource(R.drawable.ic_delete),
                         contentDescription = "Xóa",
                         tint = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.size(18.dp)
@@ -532,16 +514,16 @@ private fun HomeBottomBar(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            // Tab Tài liệu
             TextButton(
                 onClick = { onSelectTab(HomeTab.DOCS) },
                 shape = RoundedCornerShape(14.dp)
             ) {
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
                     Icon(
-                        Icons.Default.Folder,
+                        painter = painterResource(R.drawable.ic_folder),
                         contentDescription = "Tài liệu",
-                        tint = if (tab == HomeTab.DOCS) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
+                        tint = if (tab == HomeTab.DOCS) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(22.dp)
                     )
                     Text(
                         "Tài liệu",
@@ -551,14 +533,13 @@ private fun HomeBottomBar(
                 }
             }
 
-            // Cụm nút Camera nổi bật ở giữa: [1 trang] + [Quét nhiều]
             FilledTonalButton(
                 onClick = onScanSingle,
                 modifier = Modifier.height(52.dp),
                 shape = RoundedCornerShape(16.dp),
                 contentPadding = PaddingValues(horizontal = 12.dp)
             ) {
-                Icon(Icons.Default.Description, contentDescription = null, modifier = Modifier.size(18.dp))
+                Icon(painter = painterResource(R.drawable.ic_description), contentDescription = null, modifier = Modifier.size(18.dp))
                 Spacer(Modifier.width(4.dp))
                 Text("1 trang", fontWeight = FontWeight.SemiBold)
             }
@@ -569,12 +550,11 @@ private fun HomeBottomBar(
                 shape = RoundedCornerShape(16.dp),
                 contentPadding = PaddingValues(horizontal = 14.dp)
             ) {
-                Icon(Icons.Default.DocumentScanner, contentDescription = null)
+                Icon(painter = painterResource(R.drawable.ic_scanner), contentDescription = null, modifier = Modifier.size(20.dp))
                 Spacer(Modifier.width(6.dp))
                 Text("Scan", fontWeight = FontWeight.Bold)
             }
 
-            // Tab Thùng rác 30 ngày
             TextButton(
                 onClick = { onSelectTab(HomeTab.TRASH) },
                 shape = RoundedCornerShape(14.dp)
@@ -588,9 +568,10 @@ private fun HomeBottomBar(
                         }
                     ) {
                         Icon(
-                            Icons.Default.DeleteOutline,
+                            painter = painterResource(R.drawable.ic_delete),
                             contentDescription = "Thùng rác",
-                            tint = if (tab == HomeTab.TRASH) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
+                            tint = if (tab == HomeTab.TRASH) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(22.dp)
                         )
                     }
                     Text(
@@ -621,7 +602,7 @@ private fun TrashListView(
             )
         }
     } else {
-        val now = System.currentTimeMillis()
+        val now = remember(trashDocs.size) { System.currentTimeMillis() }
         LazyColumn(
             contentPadding = PaddingValues(14.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
@@ -651,13 +632,14 @@ private fun TrashListView(
                             )
                         }
                         FilledTonalIconButton(onClick = { onRestore(doc) }) {
-                            Icon(Icons.Default.RestoreFromTrash, contentDescription = "Khôi phục")
+                            Icon(painter = painterResource(R.drawable.ic_restore_trash), contentDescription = "Khôi phục", modifier = Modifier.size(20.dp))
                         }
                         IconButton(onClick = { onDeleteForever(doc) }) {
                             Icon(
-                                Icons.Default.DeleteForever,
+                                painter = painterResource(R.drawable.ic_delete_forever),
                                 contentDescription = "Xóa vĩnh viễn",
-                                tint = MaterialTheme.colorScheme.error
+                                tint = MaterialTheme.colorScheme.error,
+                                modifier = Modifier.size(20.dp)
                             )
                         }
                     }
@@ -681,7 +663,7 @@ private fun EmptyStateView(hasSearch: Boolean, onScanBatch: () -> Unit) {
             if (!hasSearch) {
                 Spacer(Modifier.height(16.dp))
                 OutlinedButton(onClick = onScanBatch, shape = RoundedCornerShape(14.dp)) {
-                    Icon(Icons.Default.DocumentScanner, contentDescription = null)
+                    Icon(painter = painterResource(R.drawable.ic_scanner), contentDescription = null, modifier = Modifier.size(20.dp))
                     Spacer(Modifier.width(8.dp))
                     Text("Quét ngay")
                 }
@@ -691,8 +673,7 @@ private fun EmptyStateView(hasSearch: Boolean, onScanBatch: () -> Unit) {
 }
 
 // =====================================================================
-// MÀN HÌNH BƯỚC 2 & 3: XEM LẠI / CHỈNH NHANH → GỬI
-// Preview lớn ở trên + dải thumbnail ngang phía dưới (kéo thả đổi thứ tự) + Undo/Redo + Gửi 1 chạm
+// MÀN HÌNH XEM LẠI / CHỈNH NHANH → GỬI 1 CHẠM
 // =====================================================================
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -726,7 +707,6 @@ private fun EditorScreen(
         onMove(from.index, to.index)
     }
 
-    // Giữ trang đang chọn hợp lệ khi xóa trang cuối
     val currentIndex = pagerState.currentPage.coerceIn(0, (doc.pages.size - 1).coerceAtLeast(0))
     val currentPage = doc.pages.getOrNull(currentIndex)
 
@@ -745,7 +725,6 @@ private fun EditorScreen(
                     }
                 },
                 title = {
-                    // Chạm vào tên -> mở hộp thoại đổi tên (tự focus + bôi đen toàn bộ)
                     Row(
                         modifier = Modifier
                             .clip(RoundedCornerShape(8.dp))
@@ -766,13 +745,13 @@ private fun EditorScreen(
                 },
                 actions = {
                     IconButton(onClick = onUndo, enabled = canUndo) {
-                        Icon(Icons.AutoMirrored.Filled.Undo, contentDescription = "Hoàn tác")
+                        Icon(painter = painterResource(R.drawable.ic_undo), contentDescription = "Hoàn tác", modifier = Modifier.size(20.dp))
                     }
                     IconButton(onClick = onRedo, enabled = canRedo) {
-                        Icon(Icons.AutoMirrored.Filled.Redo, contentDescription = "Làm lại")
+                        Icon(painter = painterResource(R.drawable.ic_redo), contentDescription = "Làm lại", modifier = Modifier.size(20.dp))
                     }
                     IconButton(onClick = onTrashDoc) {
-                        Icon(Icons.Default.DeleteOutline, contentDescription = "Chuyển vào thùng rác")
+                        Icon(painter = painterResource(R.drawable.ic_delete), contentDescription = "Chuyển vào thùng rác", modifier = Modifier.size(20.dp))
                     }
                 }
             )
@@ -795,20 +774,20 @@ private fun EditorScreen(
                         Button(
                             onClick = onSendPdf,
                             enabled = hasPages,
-                            modifier = Modifier.weight(1.2f).height(56.dp),
+                            modifier = Modifier.weight(1.2f).height(54.dp),
                             shape = RoundedCornerShape(16.dp)
                         ) {
-                            Icon(Icons.Default.PictureAsPdf, contentDescription = null)
+                            Icon(painter = painterResource(R.drawable.ic_pdf), contentDescription = null, modifier = Modifier.size(20.dp))
                             Spacer(Modifier.width(8.dp))
                             Text("Gửi PDF", fontWeight = FontWeight.Bold)
                         }
                         FilledTonalButton(
                             onClick = onSendImages,
                             enabled = hasPages,
-                            modifier = Modifier.weight(1f).height(56.dp),
+                            modifier = Modifier.weight(1f).height(54.dp),
                             shape = RoundedCornerShape(16.dp)
                         ) {
-                            Icon(Icons.Default.Image, contentDescription = null)
+                            Icon(painter = painterResource(R.drawable.ic_image), contentDescription = null, modifier = Modifier.size(20.dp))
                             Spacer(Modifier.width(8.dp))
                             Text("Gửi Ảnh", fontWeight = FontWeight.SemiBold)
                         }
@@ -823,13 +802,12 @@ private fun EditorScreen(
             if (!hasPages) {
                 Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                     FilledTonalButton(onClick = onAddPages) {
-                        Icon(Icons.Default.AddAPhoto, contentDescription = null)
+                        Icon(painter = painterResource(R.drawable.ic_add_photo), contentDescription = null, modifier = Modifier.size(20.dp))
                         Spacer(Modifier.width(8.dp))
                         Text("Quét thêm trang")
                     }
                 }
             } else {
-                // 1. Vùng xem trang lớn (vuốt ngang để xem từng trang)
                 BoxWithConstraints(
                     modifier = Modifier
                         .weight(1f)
@@ -861,7 +839,6 @@ private fun EditorScreen(
                         )
                     }
 
-                    // Nhãn Trang X / N
                     Surface(
                         shape = CircleShape,
                         color = Color.Black.copy(alpha = 0.6f),
@@ -876,7 +853,6 @@ private fun EditorScreen(
                     }
                 }
 
-                // 2. Thanh công cụ chỉnh nhanh cho trang đang chọn
                 if (currentPage != null) {
                     Row(
                         modifier = Modifier
@@ -886,18 +862,18 @@ private fun EditorScreen(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         TextButton(onClick = { onRotate(currentPage.id) }) {
-                            Icon(Icons.Default.Rotate90DegreesCw, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Icon(painter = painterResource(R.drawable.ic_rotate_right), contentDescription = null, modifier = Modifier.size(18.dp))
                             Spacer(Modifier.width(6.dp))
                             Text("Xoay 90°")
                         }
                         TextButton(onClick = onAddPages) {
-                            Icon(Icons.Default.AddAPhoto, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Icon(painter = painterResource(R.drawable.ic_add_photo), contentDescription = null, modifier = Modifier.size(18.dp))
                             Spacer(Modifier.width(6.dp))
                             Text("Thêm trang")
                         }
                         TextButton(onClick = { onDeletePage(currentPage.id) }) {
                             Icon(
-                                Icons.Default.DeleteOutline,
+                                painter = painterResource(R.drawable.ic_delete),
                                 contentDescription = null,
                                 tint = MaterialTheme.colorScheme.error,
                                 modifier = Modifier.size(18.dp)
@@ -908,16 +884,15 @@ private fun EditorScreen(
                     }
                 }
 
-                // 3. Dải thumbnail ngang phía dưới (chạm để chuyển trang, giữ & kéo để đổi thứ tự)
+                // Dải thumbnail ngang O(1) với itemsIndexed (chạm chuyển trang, giữ-kéo đổi thứ tự)
                 LazyRow(
                     state = stripState,
                     contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    modifier = Modifier.fillMaxWidth().height(94.dp)
+                    modifier = Modifier.fillMaxWidth().height(92.dp)
                 ) {
-                    items(doc.pages, key = { it.id }) { page ->
+                    itemsIndexed(doc.pages, key = { _, page -> page.id }) { idx, page ->
                         ReorderableItem(reorderStripState, key = page.id) { isDragging ->
-                            val idx = doc.pages.indexOf(page)
                             val isSelected = idx == currentIndex
                             val borderColor = if (isSelected) MaterialTheme.colorScheme.primary else Color.Transparent
                             Box(
@@ -965,24 +940,26 @@ private fun EditorScreen(
 }
 
 // =====================================================================
-// BỘ CHỌN 3 MỨC DUNG LƯỢNG (Nhỏ / Cân bằng / Cao)
+// BỘ CHỌN 3 MỨC DUNG LƯỢNG (cuộn ngang an toàn trên màn hình nhỏ 360dp)
 // =====================================================================
 @Composable
 private fun QualitySelectorRow(
     quality: ExportQuality,
     onQualityChange: (ExportQuality) -> Unit
 ) {
-    Row(
+    LazyRow(
         modifier = Modifier.fillMaxWidth(),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(6.dp)
+        horizontalArrangement = Arrangement.spacedBy(8.dp)
     ) {
-        Text(
-            "Dung lượng:",
-            style = MaterialTheme.typography.labelMedium,
-            color = MaterialTheme.colorScheme.onSurfaceVariant
-        )
-        ExportQuality.entries.forEach { option ->
+        item {
+            Text(
+                "Chất lượng:",
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+        items(ExportQuality.entries) { option ->
             FilterChip(
                 selected = quality == option,
                 onClick = { onQualityChange(option) },

@@ -1,18 +1,30 @@
 package com.scanvl.app.camera
 
+import android.Manifest
+import android.annotation.SuppressLint
 import android.content.Context
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.media.MediaActionSound
+import android.net.Uri
+import android.os.SystemClock
+import android.provider.Settings
+import android.util.Size
+import android.view.MotionEvent
 import android.view.ViewGroup
-import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.camera.core.Camera
 import androidx.camera.core.CameraSelector
+import androidx.camera.core.FocusMeteringAction
 import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.ImageCapture
 import androidx.camera.core.ImageCaptureException
 import androidx.camera.core.Preview
+import androidx.camera.core.TorchState
+import androidx.camera.core.resolutionselector.AspectRatioStrategy
+import androidx.camera.core.resolutionselector.ResolutionSelector
+import androidx.camera.core.resolutionselector.ResolutionStrategy
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
 import androidx.compose.animation.AnimatedVisibility
@@ -28,9 +40,9 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -43,16 +55,8 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Close
-import androidx.compose.material.icons.filled.Crop
-import androidx.compose.material.icons.filled.FlashAuto
-import androidx.compose.material.icons.filled.FlashOff
-import androidx.compose.material.icons.filled.FlashOn
-import androidx.compose.material.icons.filled.HighQuality
-import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.MoreVert
-import androidx.compose.material.icons.filled.PictureAsPdf
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -62,16 +66,17 @@ import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
-import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -89,19 +94,28 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
-import androidx.compose.ui.platform.LocalLifecycleOwner
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import coil.compose.AsyncImage
+import coil.request.ImageRequest
+import com.scanvl.app.AppViewModel
+import com.scanvl.app.R
+import com.scanvl.app.data.CameraScanTab
 import com.scanvl.app.data.CapturedPhoto
 import com.scanvl.app.data.DocumentFilter
-import com.scanvl.app.data.DocumentStore
 import com.scanvl.app.data.QuickSendAction
+import com.scanvl.app.util.PerfMetrics
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -110,208 +124,357 @@ import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
-import java.util.UUID
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.roundToInt
 
 enum class CameraFlashMode {
     OFF, ON, AUTO
 }
 
-enum class CameraScanTab {
-    SINGLE, BATCH
-}
-
 /**
- * Giao diện Quét Tài Liệu chuẩn:
- * - Cân bằng điện thoại (Spirit Level tròn có dấu cộng xanh và bóng nước)
- * - Chụp đơn (1 trang) & Chụp hàng loạt (nhiều trang liên tục)
- * - Xem thumbnail ảnh vừa chụp với badge đỏ, nút "Sửa đổi" mở màn hình xem/sửa/xóa
- * - Nút "Hoàn thành" màu ngọc lam
+ * Màn hình Camera Quét Tài Liệu siêu tốc, tối giản & ổn định:
+ * - Pre-warm CameraProvider song song từ Activity.onCreate().
+ * - Nhận diện khung tài liệu trực tiếp trên Y-plane (0 Bitmap allocation, < 3ms/frame).
+ * - Cô lập hoàn toàn cảm biến cân bằng (không gây recompose toàn màn hình; tắt ngay ở background).
+ * - Nút Chụp CỐ ĐỊNH 100% vị trí ở giữa đáy -> chụp liên thanh 1 tay không bao giờ bấm nhầm.
+ * - Tap-to-Focus + Flash 3 chế độ chuẩn + Hàng đợi xử lý nền chống OOM & Race Condition.
  */
 @Composable
 fun CameraScannerScreen(
+    vm: AppViewModel,
     initialTab: CameraScanTab = CameraScanTab.BATCH,
     onClose: () -> Unit,
-    onFinishScan: (List<CapturedPhoto>, QuickSendAction) -> Unit
+    onFinishAndSend: (QuickSendAction, String?) -> Unit
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
     val haptic = LocalHapticFeedback.current
     val scope = rememberCoroutineScope()
 
-    // Kiểm tra quyền Camera
+    // 1. Kiểm tra & xử lý quyền Camera (hỗ trợ nút Mở Cài Đặt khi bị từ chối vĩnh viễn)
     var hasCameraPermission by remember {
         mutableStateOf(
-            ContextCompat.checkSelfPermission(context, android.Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
+            ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
         )
     }
+    var permissionRequestedOnce by remember { mutableStateOf(false) }
+
     val permissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { granted ->
         hasCameraPermission = granted
-        if (!granted) {
-            Toast.makeText(context, "Cần cấp quyền Camera để quét tài liệu", Toast.LENGTH_SHORT).show()
-            onClose()
+        permissionRequestedOnce = true
+    }
+
+    // Tự cập nhật quyền khi người dùng quay lại từ màn hình Cài đặt hệ thống
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                hasCameraPermission = ContextCompat.checkSelfPermission(
+                    context, Manifest.permission.CAMERA
+                ) == PackageManager.PERMISSION_GRANTED
+            }
         }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
     LaunchedEffect(Unit) {
         if (!hasCameraPermission) {
-            permissionLauncher.launch(android.Manifest.permission.CAMERA)
+            permissionLauncher.launch(Manifest.permission.CAMERA)
         }
     }
 
     if (!hasCameraPermission) {
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .background(Color.Black),
-            contentAlignment = Alignment.Center
-        ) {
-            Text("Đang yêu cầu quyền camera...", color = Color.White)
-        }
+        CameraPermissionFallback(
+            deniedBefore = permissionRequestedOnce,
+            onRequestAgain = { permissionLauncher.launch(Manifest.permission.CAMERA) },
+            onOpenSettings = {
+                val intent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                    data = Uri.fromParts("package", context.packageName, null)
+                }
+                context.startActivity(intent)
+            },
+            onClose = onClose
+        )
         return
     }
 
-    // State Camera & Sensor & Settings
-    val store = remember { DocumentStore(context) }
-    var isShutterSoundEnabled by remember { mutableStateOf(store.isShutterSoundEnabled) }
-    var isAutoCropEnabled by remember { mutableStateOf(store.isAutoCropEnabled) }
-    var isAutoSnapLevelEnabled by remember { mutableStateOf(store.isAutoSnapLevelEnabled) }
-    var selectedFilter by remember { mutableStateOf(store.defaultFilter) }
+    // 2. State điều khiển phiên Camera (dữ liệu ảnh lưu trong vm -> không mất khi xoay màn hình)
+    val capturedPhotos = vm.sessionPhotos
+    val quickSendPhoto = vm.quickSendPhotoId?.let { id -> capturedPhotos.firstOrNull { it.id == id } }
+    val scanTab = vm.cameraSession?.tab ?: initialTab
 
-    val levelState by rememberDeviceLevel()
-    var scanTab by remember { mutableStateOf(initialTab) }
     var flashMode by remember { mutableStateOf(CameraFlashMode.OFF) }
-    var isHdMode by remember { mutableStateOf(true) }
     var showMoreMenu by remember { mutableStateOf(false) }
-    var showLevelIndicator by remember { mutableStateOf(true) }
-
-    val capturedPhotos = remember { mutableStateListOf<CapturedPhoto>() }
     var isReviewing by remember { mutableStateOf(false) }
     var reviewStartIndex by remember { mutableIntStateOf(0) }
-    var quickSendPhoto by remember { mutableStateOf<CapturedPhoto?>(null) }
-    var lastAutoSnapTime by remember { mutableLongStateOf(0L) }
+    var statusPillText by remember { mutableStateOf<String?>(null) }
+    var statusPillSeq by remember { mutableIntStateOf(0) }
+
+    // Vòng lấy nét khi chạm kính ngắm (Tap-to-Focus)
+    var focusTapOffset by remember { mutableStateOf<Offset?>(null) }
+    var focusTapSeq by remember { mutableIntStateOf(0) }
 
     // Shutter animation state
     var isShooting by remember { mutableStateOf(false) }
     val shutterFlashAlpha = remember { Animatable(0f) }
     val shutterButtonScale = remember { Animatable(1f) }
 
-    // CameraX objects
+    fun showStatusPill(message: String) {
+        statusPillText = message
+        statusPillSeq++
+    }
+
+    LaunchedEffect(statusPillSeq) {
+        if (statusPillText != null) {
+            delay(1150)
+            statusPillText = null
+        }
+    }
+
+    LaunchedEffect(focusTapSeq) {
+        if (focusTapOffset != null) {
+            delay(650)
+            focusTapOffset = null
+        }
+    }
+
+    // 3. Lazy-load MediaActionSound ở background CHỈ KHI bật âm thanh (0ms trên Main Thread mặc định)
+    var shutterSound by remember { mutableStateOf<MediaActionSound?>(null) }
+    LaunchedEffect(vm.isShutterSoundEnabled) {
+        if (vm.isShutterSoundEnabled && shutterSound == null) {
+            shutterSound = withContext(Dispatchers.IO) {
+                try {
+                    MediaActionSound().apply { load(MediaActionSound.SHUTTER_CLICK) }
+                } catch (_: Exception) {
+                    null
+                }
+            }
+        }
+    }
+    DisposableEffect(Unit) {
+        onDispose {
+            shutterSound?.release()
+            shutterSound = null
+        }
+    }
+
+    // 4. CameraX UseCases + Tái sử dụng DetectionWorkspace (0 Bitmap allocation mỗi frame)
     val imageCapture = remember {
         ImageCapture.Builder()
             .setCaptureMode(ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY)
+            .setFlashMode(ImageCapture.FLASH_MODE_OFF)
             .build()
     }
     val analysisExecutor = remember { Executors.newSingleThreadExecutor() }
+    val detectionWorkspace = remember { DetectionWorkspace() }
     var liveCornersNorm by remember { mutableStateOf<DocumentCornersNorm?>(null) }
     var missedDetectionFrames by remember { mutableIntStateOf(0) }
     var lastAnalysisTime by remember { mutableLongStateOf(0L) }
 
+    // Trạng thái đọc an toàn từ thread nền (không đọc Compose state trực tiếp từ analysisExecutor)
+    val analysisActiveRef = remember { AtomicBoolean(true) }
+    SideEffect {
+        analysisActiveRef.set(vm.isAutoCropEnabled && !isShooting && !isReviewing && quickSendPhoto == null)
+    }
+
     val imageAnalysis = remember {
+        val resolutionSelector = ResolutionSelector.Builder()
+            .setAspectRatioStrategy(AspectRatioStrategy.RATIO_4_3_FALLBACK_AUTO_STRATEGY)
+            .setResolutionStrategy(
+                ResolutionStrategy(
+                    Size(640, 480),
+                    ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER
+                )
+            )
+            .build()
         ImageAnalysis.Builder()
             .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
-            .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_RGBA_8888)
-            .setTargetResolution(android.util.Size(480, 640))
+            .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_YUV_420_888)
+            .setResolutionSelector(resolutionSelector)
             .build()
     }
-    var cameraControl: Camera? by remember { mutableStateOf(null) }
 
-    val sound = remember { MediaActionSound().apply { load(MediaActionSound.SHUTTER_CLICK) } }
+    var cameraProvider by remember { mutableStateOf<ProcessCameraProvider?>(null) }
+    var previewViewRef by remember { mutableStateOf<PreviewView?>(null) }
+    var cameraControl by remember { mutableStateOf<Camera?>(null) }
+
+    // Nạp từ future đã pre-warm ngay trong MainActivity.onCreate()
+    LaunchedEffect(context) {
+        val future = CameraWarmup.preload(context)
+        future.addListener({
+            try {
+                cameraProvider = future.get()
+            } catch (e: Exception) {
+                e.printStackTrace()
+            }
+        }, ContextCompat.getMainExecutor(context))
+    }
+
+    // Bind / Rebind CameraX tối ưu: chỉ bind ImageAnalysis khi bật Tự động cắt viền
+    LaunchedEffect(cameraProvider, previewViewRef, vm.isAutoCropEnabled) {
+        val provider = cameraProvider ?: return@LaunchedEffect
+        val pv = previewViewRef ?: return@LaunchedEffect
+
+        val preview = Preview.Builder().build().also {
+            it.setSurfaceProvider(pv.surfaceProvider)
+        }
+
+        try {
+            provider.unbindAll()
+            val boundCamera = if (vm.isAutoCropEnabled) {
+                imageAnalysis.setAnalyzer(analysisExecutor) { imageProxy ->
+                    try {
+                        val now = SystemClock.elapsedRealtime()
+                        if (analysisActiveRef.get() && now - lastAnalysisTime >= 95L) {
+                            lastAnalysisTime = now
+                            val t0 = System.nanoTime()
+                            val yPlane = imageProxy.planes[0]
+                            val detected = DocumentCropper.detectCornersFromYPlane(
+                                yBuffer = yPlane.buffer,
+                                width = imageProxy.width,
+                                height = imageProxy.height,
+                                rowStride = yPlane.rowStride,
+                                pixelStride = yPlane.pixelStride,
+                                rotationDegrees = imageProxy.imageInfo.rotationDegrees,
+                                workspace = detectionWorkspace
+                            )
+                            PerfMetrics.recordFrameDetectNs(System.nanoTime() - t0)
+
+                            scope.launch(Dispatchers.Main) {
+                                if (detected.isDetected) {
+                                    missedDetectionFrames = 0
+                                    val prev = liveCornersNorm
+                                    liveCornersNorm = if (prev == null || !prev.isDetected) {
+                                        detected
+                                    } else {
+                                        val a = 0.42f
+                                        DocumentCornersNorm(
+                                            topLeft = NormPoint(
+                                                prev.topLeft.x * (1f - a) + detected.topLeft.x * a,
+                                                prev.topLeft.y * (1f - a) + detected.topLeft.y * a
+                                            ),
+                                            topRight = NormPoint(
+                                                prev.topRight.x * (1f - a) + detected.topRight.x * a,
+                                                prev.topRight.y * (1f - a) + detected.topRight.y * a
+                                            ),
+                                            bottomRight = NormPoint(
+                                                prev.bottomRight.x * (1f - a) + detected.bottomRight.x * a,
+                                                prev.bottomRight.y * (1f - a) + detected.bottomRight.y * a
+                                            ),
+                                            bottomLeft = NormPoint(
+                                                prev.bottomLeft.x * (1f - a) + detected.bottomLeft.x * a,
+                                                prev.bottomLeft.y * (1f - a) + detected.bottomLeft.y * a
+                                            ),
+                                            frameWidth = detected.frameWidth,
+                                            frameHeight = detected.frameHeight,
+                                            isDetected = true
+                                        )
+                                    }
+                                } else {
+                                    missedDetectionFrames++
+                                    if (missedDetectionFrames > 4) {
+                                        liveCornersNorm = detected
+                                    }
+                                }
+                            }
+                        }
+                    } catch (_: Exception) {
+                    } finally {
+                        imageProxy.close()
+                    }
+                }
+                provider.bindToLifecycle(
+                    lifecycleOwner,
+                    CameraSelector.DEFAULT_BACK_CAMERA,
+                    preview,
+                    imageCapture,
+                    imageAnalysis
+                )
+            } else {
+                imageAnalysis.clearAnalyzer()
+                liveCornersNorm = null
+                provider.bindToLifecycle(
+                    lifecycleOwner,
+                    CameraSelector.DEFAULT_BACK_CAMERA,
+                    preview,
+                    imageCapture
+                )
+            }
+
+            cameraControl = boundCamera
+            // Áp lại chế độ đèn Flash sau khi bind
+            applyFlashMode(flashMode, boundCamera, imageCapture)
+        } catch (e: Exception) {
+            e.printStackTrace()
+        }
+    }
+
+    // Đồng bộ lại trạng thái đèn pin khi quay lại từ khóa màn hình / app khác
+    DisposableEffect(lifecycleOwner, cameraControl) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                val cam = cameraControl ?: return@LifecycleEventObserver
+                if (flashMode == CameraFlashMode.ON) {
+                    cam.cameraControl.enableTorch(true)
+                } else if (cam.cameraInfo.torchState.value == TorchState.ON) {
+                    cam.cameraControl.enableTorch(false)
+                }
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+        }
+    }
+
     DisposableEffect(Unit) {
         onDispose {
-            sound.release()
+            imageAnalysis.clearAnalyzer()
+            cameraProvider?.unbindAll()
             analysisExecutor.shutdown()
         }
     }
 
-    // Haptic feedback khi điện thoại đạt mức cân bằng hoàn hảo
-    var wasBalanced by remember { mutableStateOf(false) }
-    LaunchedEffect(levelState.isBalanced) {
-        if (levelState.isBalanced && !wasBalanced) {
-            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-        }
-        wasBalanced = levelState.isBalanced
-    }
-
-    // Hàm chụp ảnh chính: TỐC ĐỘ CAO, KHÔNG KHÓA NÚT CHỤP (Non-blocking Burst Capture)
+    // 5. Hàm chụp ảnh chính: Không khóa nút chụp lâu, đẩy hậu kỳ vào hàng đợi chống OOM của ViewModel
     fun performShutter() {
         if (isShooting) return
         isShooting = true
+        val shutterStartMs = SystemClock.elapsedRealtime()
 
-        // Chớp animation & âm thanh (nếu bật)
         scope.launch {
-            if (isShutterSoundEnabled) {
-                sound.play(MediaActionSound.SHUTTER_CLICK)
+            if (vm.isShutterSoundEnabled) {
+                shutterSound?.play(MediaActionSound.SHUTTER_CLICK)
             }
             haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-            shutterButtonScale.animateTo(0.85f, tween(70))
-            shutterButtonScale.animateTo(1f, tween(90))
+            shutterButtonScale.animateTo(0.86f, tween(60))
+            shutterButtonScale.animateTo(1f, tween(80))
         }
         scope.launch {
-            shutterFlashAlpha.snapTo(0.6f)
-            shutterFlashAlpha.animateTo(0f, tween(150))
+            shutterFlashAlpha.snapTo(0.55f)
+            shutterFlashAlpha.animateTo(0f, tween(130))
         }
 
-        // Chụp và lưu ảnh vào cache session
         takePhoto(
             context = context,
+            sessionDir = vm.store.sessionCacheDir(),
             imageCapture = imageCapture,
             onSuccess = { file ->
-                // MỞ KHÓA NÚT CHỤP NGAY LẬP TỨC: Người dùng có thể bấm chụp tiếp tục không trễ
+                PerfMetrics.logCaptureSaved(SystemClock.elapsedRealtime() - shutterStartMs)
                 isShooting = false
-
-                val filterToApply = selectedFilter
-                val item = CapturedPhoto(file = file, filter = filterToApply)
-                capturedPhotos.add(item)
-
-                // Nếu là chế độ chụp đơn: mở ngay thanh 1 chạm Gửi PDF / Gửi Ảnh
-                if (scanTab == CameraScanTab.SINGLE) {
-                    quickSendPhoto = item
-                }
-
-                // Xử lý nắn viền & bộ lọc ngầm trên background thread không gây đơ UI
-                scope.launch(Dispatchers.Default) {
-                    if (isAutoCropEnabled || filterToApply != DocumentFilter.ORIGINAL) {
-                        DocumentCropper.processFile(
-                            file = file,
-                            corners = null,
-                            filter = filterToApply
-                        )
-                        withContext(Dispatchers.Main) {
-                            val idx = capturedPhotos.indexOfFirst { it.file.absolutePath == file.absolutePath }
-                            if (idx >= 0) {
-                                capturedPhotos[idx] = capturedPhotos[idx].copy(id = UUID.randomUUID().toString())
-                            }
-                        }
-                    }
-                }
+                vm.enqueueCapturedPhoto(
+                    rawFile = file,
+                    openQuickSend = (scanTab == CameraScanTab.SINGLE)
+                )
             },
             onError = {
                 isShooting = false
-                Toast.makeText(context, "Lỗi khi chụp: ${it.message}", Toast.LENGTH_SHORT).show()
+                showStatusPill("Lỗi chụp ảnh, vui lòng thử lại")
             }
         )
-    }
-
-    // Tự động chụp khi điện thoại đạt mức cân bằng và đứng yên (Auto-Snap on Steady Level)
-    LaunchedEffect(levelState.isBalanced, isAutoSnapLevelEnabled) {
-        if (!isAutoSnapLevelEnabled) return@LaunchedEffect
-        if (levelState.isBalanced) {
-            val startTime = System.currentTimeMillis()
-            while (levelState.isBalanced) {
-                val elapsed = System.currentTimeMillis() - startTime
-                val now = System.currentTimeMillis()
-                if (elapsed >= 450 && now - lastAutoSnapTime >= 1800 && !isShooting && !isReviewing && quickSendPhoto == null) {
-                    lastAutoSnapTime = now
-                    performShutter()
-                    break
-                }
-                delay(50)
-            }
-        }
     }
 
     Box(
@@ -319,103 +482,61 @@ fun CameraScannerScreen(
             .fillMaxSize()
             .background(Color.Black)
     ) {
-        // 1. Live Camera Preview
+        // 1. Live Camera Preview + Tap-to-Focus + Theo dõi STREAMING để đo thời gian camera sẵn sàng
         AndroidView(
             factory = { ctx ->
+                @SuppressLint("ClickableViewAccessibility")
                 val previewView = PreviewView(ctx).apply {
                     layoutParams = ViewGroup.LayoutParams(
                         ViewGroup.LayoutParams.MATCH_PARENT,
                         ViewGroup.LayoutParams.MATCH_PARENT
                     )
                     scaleType = PreviewView.ScaleType.FILL_CENTER
-                }
+                    implementationMode = PreviewView.ImplementationMode.PERFORMANCE
 
-                val cameraProviderFuture = ProcessCameraProvider.getInstance(ctx)
-                cameraProviderFuture.addListener({
-                    val cameraProvider = cameraProviderFuture.get()
-                    val preview = Preview.Builder().build().also {
-                        it.setSurfaceProvider(previewView.surfaceProvider)
-                    }
-
-                    // Phân tích hình ảnh thời gian thực để nhận diện và đóng khung viền mép giấy
-                    imageAnalysis.setAnalyzer(analysisExecutor) { imageProxy ->
-                        val now = System.currentTimeMillis()
-                        if (now - lastAnalysisTime >= 90 && isAutoCropEnabled && !isShooting && !isReviewing && quickSendPhoto == null) {
-                            lastAnalysisTime = now
-                            try {
-                                val rotation = imageProxy.imageInfo.rotationDegrees
-                                val rawBmp = imageProxy.toBitmap()
-                                // Xoay ảnh về đúng chiều màn hình (Portrait) trước khi nhận diện
-                                val rotatedBmp = if (rotation != 0) {
-                                    val m = android.graphics.Matrix().apply { postRotate(rotation.toFloat()) }
-                                    val r = android.graphics.Bitmap.createBitmap(rawBmp, 0, 0, rawBmp.width, rawBmp.height, m, true)
-                                    if (r !== rawBmp) rawBmp.recycle()
-                                    r
-                                } else {
-                                    rawBmp
-                                }
-
-                                val detected = DocumentCropper.detectCornersNorm(rotatedBmp)
-                                rotatedBmp.recycle()
-
-                                scope.launch(Dispatchers.Main) {
-                                    if (detected.isDetected) {
-                                        missedDetectionFrames = 0
-                                        val prev = liveCornersNorm
-                                        if (prev == null || !prev.isDetected) {
-                                            liveCornersNorm = detected
-                                        } else {
-                                            // Làm mượt bằng Exponential Moving Average (EMA) để khung không rung lắc
-                                            val a = 0.40f
-                                            liveCornersNorm = DocumentCornersNorm(
-                                                topLeft = android.graphics.PointF(prev.topLeft.x * (1 - a) + detected.topLeft.x * a, prev.topLeft.y * (1 - a) + detected.topLeft.y * a),
-                                                topRight = android.graphics.PointF(prev.topRight.x * (1 - a) + detected.topRight.x * a, prev.topRight.y * (1 - a) + detected.topRight.y * a),
-                                                bottomRight = android.graphics.PointF(prev.bottomRight.x * (1 - a) + detected.bottomRight.x * a, prev.bottomRight.y * (1 - a) + detected.bottomRight.y * a),
-                                                bottomLeft = android.graphics.PointF(prev.bottomLeft.x * (1 - a) + detected.bottomLeft.x * a, prev.bottomLeft.y * (1 - a) + detected.bottomLeft.y * a),
-                                                isDetected = true
-                                            )
-                                        }
-                                    } else {
-                                        missedDetectionFrames++
-                                        if (missedDetectionFrames > 4) {
-                                            liveCornersNorm = DocumentCornersNorm.defaultGuide()
-                                        }
-                                    }
-                                }
-                            } catch (_: Exception) {}
+                    previewStreamState.observe(lifecycleOwner) { state ->
+                        if (state == PreviewView.StreamState.STREAMING) {
+                            PerfMetrics.markCameraStreaming()
                         }
-                        imageProxy.close()
                     }
 
-                    val cameraSelector = CameraSelector.DEFAULT_BACK_CAMERA
-                    try {
-                        cameraProvider.unbindAll()
-                        cameraControl = cameraProvider.bindToLifecycle(
-                            lifecycleOwner,
-                            cameraSelector,
-                            preview,
-                            imageCapture,
-                            imageAnalysis
-                        )
-                    } catch (e: Exception) {
-                        e.printStackTrace()
+                    setOnTouchListener { view, event ->
+                        if (event.action == MotionEvent.ACTION_UP) {
+                            val point = meteringPointFactory.createPoint(event.x, event.y)
+                            val action = FocusMeteringAction.Builder(
+                                point,
+                                FocusMeteringAction.FLAG_AF or FocusMeteringAction.FLAG_AE
+                            ).setAutoCancelDuration(3, TimeUnit.SECONDS).build()
+                            cameraControl?.cameraControl?.startFocusAndMetering(action)
+                            focusTapOffset = Offset(event.x, event.y)
+                            focusTapSeq++
+                            view.performClick()
+                            true
+                        } else {
+                            event.action == MotionEvent.ACTION_DOWN
+                        }
                     }
-                }, ContextCompat.getMainExecutor(ctx))
-
+                }
+                previewViewRef = previewView
                 previewView
             },
             modifier = Modifier.fillMaxSize()
         )
 
-        // 1.5. KHUNG NHẬN DIỆN TÀI LIỆU THỜI GIAN THỰC (Real-time Document Framing Box)
-        if (isAutoCropEnabled && !isShooting && !isReviewing && quickSendPhoto == null) {
+        // 1.5. Khung nhận diện mép tài liệu thời gian thực (tỉ lệ động từ imageProxy)
+        if (vm.isAutoCropEnabled && !isShooting && !isReviewing && quickSendPhoto == null) {
             LiveDocumentFrameOverlay(
                 cornersNorm = liveCornersNorm,
                 modifier = Modifier.fillMaxSize()
             )
         }
 
-        // 2. Chớp trắng khi chụp
+        // 1.6. Vòng báo lấy nét khi chạm (Tap-to-Focus)
+        focusTapOffset?.let { tap ->
+            FocusRingOverlay(center = tap, modifier = Modifier.fillMaxSize())
+        }
+
+        // 2. Chớp trắng nhẹ khi chụp
         if (shutterFlashAlpha.value > 0f) {
             Box(
                 modifier = Modifier
@@ -425,87 +546,99 @@ fun CameraScannerScreen(
             )
         }
 
-        // 3. CÂN BẰNG ĐIỆN THOẠI (Spirit Level indicator - góc trên bên trái)
-        if (showLevelIndicator) {
-            LevelIndicatorOverlay(
-                levelState = levelState,
-                modifier = Modifier
-                    .statusBarsPadding()
-                    .padding(top = 64.dp, start = 16.dp)
-                    .align(Alignment.TopStart)
-            )
+        // 3. Cân bằng điện thoại & Auto-Snap (CÔ LẬP hoàn toàn — không gây recompose màn hình Camera)
+        LevelAndAutoSnapLayer(
+            showIndicator = vm.showLevelIndicator,
+            autoSnapEnabled = vm.isAutoSnapLevelEnabled,
+            cameraActive = !isShooting && !isReviewing && quickSendPhoto == null,
+            onAutoSnap = { performShutter() },
+            modifier = Modifier
+                .statusBarsPadding()
+                .padding(top = 64.dp, start = 16.dp)
+                .align(Alignment.TopStart)
+        )
 
-            // Thước đo góc nghiêng bên cạnh phải
-            TiltAngleGauge(
-                tiltAngle = levelState.tiltAngle,
-                isBalanced = levelState.isBalanced,
-                modifier = Modifier
-                    .padding(end = 12.dp, top = 180.dp)
-                    .align(Alignment.TopEnd)
-            )
-        }
-
-        // 4. TOP BAR: [X] bên trái, [Flash] [Bộ lọc] [HD] [...] bên phải
+        // 4. TOP BAR gọn gàng: [X] bên trái — [Flash] [Bộ lọc] [•••] bên phải (đã xóa nút HD giả)
         TopCameraBar(
             flashMode = flashMode,
-            isHdMode = isHdMode,
             showMoreMenu = showMoreMenu,
-            showLevelIndicator = showLevelIndicator,
-            isShutterSoundEnabled = isShutterSoundEnabled,
-            isAutoCropEnabled = isAutoCropEnabled,
-            isAutoSnapLevelEnabled = isAutoSnapLevelEnabled,
-            selectedFilter = selectedFilter,
+            showLevelIndicator = vm.showLevelIndicator,
+            isShutterSoundEnabled = vm.isShutterSoundEnabled,
+            isAutoCropEnabled = vm.isAutoCropEnabled,
+            isAutoSnapLevelEnabled = vm.isAutoSnapLevelEnabled,
+            selectedFilter = vm.defaultFilter,
             onClose = onClose,
             onToggleFlash = {
-                flashMode = when (flashMode) {
+                val next = when (flashMode) {
                     CameraFlashMode.OFF -> CameraFlashMode.ON
                     CameraFlashMode.ON -> CameraFlashMode.AUTO
                     CameraFlashMode.AUTO -> CameraFlashMode.OFF
                 }
-                val torchOn = (flashMode == CameraFlashMode.ON)
-                cameraControl?.cameraControl?.enableTorch(torchOn)
+                flashMode = next
+                applyFlashMode(next, cameraControl, imageCapture)
+                showStatusPill(
+                    when (next) {
+                        CameraFlashMode.OFF -> "Flash: Tắt"
+                        CameraFlashMode.ON -> "Đèn pin: Bật"
+                        CameraFlashMode.AUTO -> "Flash: Tự động"
+                    }
+                )
             },
-            onToggleHd = { isHdMode = !isHdMode },
             onToggleMoreMenu = { showMoreMenu = !showMoreMenu },
-            onToggleLevel = { showLevelIndicator = !showLevelIndicator },
+            onToggleLevel = {
+                val next = vm.toggleShowLevelIndicator()
+                showStatusPill(if (next) "Cân bằng điện thoại: Bật" else "Cân bằng điện thoại: Tắt")
+            },
             onToggleSound = {
-                val next = !isShutterSoundEnabled
-                isShutterSoundEnabled = next
-                store.isShutterSoundEnabled = next
-                Toast.makeText(context, if (next) "Âm thanh chụp: Bật" else "Âm thanh chụp: Đã tắt (Im lặng)", Toast.LENGTH_SHORT).show()
+                val next = vm.toggleShutterSound()
+                showStatusPill(if (next) "Âm thanh chụp: Bật" else "Âm thanh chụp: Im lặng")
             },
             onToggleAutoCrop = {
-                val next = !isAutoCropEnabled
-                isAutoCropEnabled = next
-                store.isAutoCropEnabled = next
-                Toast.makeText(context, if (next) "Tự động cắt viền: Bật" else "Tự động cắt viền: Tắt (Giữ toàn khung)", Toast.LENGTH_SHORT).show()
+                val next = vm.toggleAutoCrop()
+                showStatusPill(if (next) "Tự động cắt viền: Bật" else "Tự động cắt viền: Tắt")
             },
             onToggleAutoSnapLevel = {
-                val next = !isAutoSnapLevelEnabled
-                isAutoSnapLevelEnabled = next
-                store.isAutoSnapLevelEnabled = next
-                Toast.makeText(context, if (next) "Tự chụp khi cân bằng: Bật" else "Tự chụp khi cân bằng: Tắt", Toast.LENGTH_SHORT).show()
+                val next = vm.toggleAutoSnapLevel()
+                showStatusPill(if (next) "Tự chụp khi cân bằng: Bật" else "Tự chụp khi cân bằng: Tắt")
             },
             onCycleFilter = {
-                val next = when (selectedFilter) {
-                    DocumentFilter.MAGIC_DOC -> DocumentFilter.BW
-                    DocumentFilter.BW -> DocumentFilter.ORIGINAL
-                    DocumentFilter.ORIGINAL -> DocumentFilter.MAGIC_DOC
-                }
-                selectedFilter = next
-                store.defaultFilter = next
-                Toast.makeText(context, "Bộ lọc: ${next.label}", Toast.LENGTH_SHORT).show()
+                val next = vm.cycleDefaultFilter()
+                showStatusPill("Bộ lọc: ${next.label}")
             }
         )
 
-        // 5. BOTTOM CONTROLS: Mode [Chụp đơn | Hàng loạt], Shutter, Thumbnail [Sửa đổi], Nút [Hoàn thành]
+        // 4.5. Status Pill gọn nhẹ thay thế Toast spam hệ thống
+        AnimatedVisibility(
+            visible = statusPillText != null,
+            enter = fadeIn(tween(120)),
+            exit = fadeOut(tween(160)),
+            modifier = Modifier
+                .statusBarsPadding()
+                .padding(top = 62.dp)
+                .align(Alignment.TopCenter)
+        ) {
+            Surface(
+                shape = RoundedCornerShape(20.dp),
+                color = Color.Black.copy(alpha = 0.72f)
+            ) {
+                Text(
+                    text = statusPillText.orEmpty(),
+                    color = Color.White,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Medium,
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp)
+                )
+            }
+        }
+
+        // 5. BOTTOM CONTROLS: Nút Chụp CỐ ĐỊNH 100% ở giữa; Trái = Thumbnail + Sửa đổi; Phải = Hoàn thành
         BottomControlsBar(
             scanTab = scanTab,
             capturedCount = capturedPhotos.size,
             latestPhoto = capturedPhotos.lastOrNull(),
             isShooting = isShooting,
             shutterScale = shutterButtonScale.value,
-            onSelectTab = { scanTab = it },
+            onSelectTab = { vm.updateCameraTab(it) },
             onShutterClick = { performShutter() },
             onOpenReview = {
                 if (capturedPhotos.isNotEmpty()) {
@@ -515,13 +648,13 @@ fun CameraScannerScreen(
             },
             onFinish = {
                 if (capturedPhotos.isNotEmpty()) {
-                    onFinishScan(capturedPhotos.toList(), QuickSendAction.NONE)
+                    onFinishAndSend(QuickSendAction.NONE, null)
                 }
             },
             modifier = Modifier.align(Alignment.BottomCenter)
         )
 
-        // 6. THANH 1 CHẠM GỬI NHANH CHO CHẾ ĐỘ CHỤP ĐƠN (Zero-Latency 2-tap UX)
+        // 6. Thanh 1 chạm gửi nhanh cho Chụp đơn (2 chạm: Chụp -> Gửi PDF / Gửi Ảnh)
         if (quickSendPhoto != null) {
             Box(
                 modifier = Modifier
@@ -530,190 +663,282 @@ fun CameraScannerScreen(
                 contentAlignment = Alignment.BottomCenter
             ) {
                 QuickSendSheet(
-                    photo = quickSendPhoto!!,
-                    onSendPdf = {
-                        val p = quickSendPhoto!!
-                        quickSendPhoto = null
-                        onFinishScan(listOf(p), QuickSendAction.SEND_PDF)
-                    },
-                    onSendImages = {
-                        val p = quickSendPhoto!!
-                        quickSendPhoto = null
-                        onFinishScan(listOf(p), QuickSendAction.SEND_IMAGES)
-                    },
+                    photo = quickSendPhoto,
+                    onSendPdf = { onFinishAndSend(QuickSendAction.SEND_PDF, quickSendPhoto.id) },
+                    onSendImages = { onFinishAndSend(QuickSendAction.SEND_IMAGES, quickSendPhoto.id) },
                     onEdit = {
-                        val p = quickSendPhoto!!
-                        quickSendPhoto = null
-                        reviewStartIndex = capturedPhotos.indexOfFirst { it.file.absolutePath == p.file.absolutePath }.coerceAtLeast(0)
+                        val idx = capturedPhotos.indexOfFirst { it.id == quickSendPhoto.id }.coerceAtLeast(0)
+                        vm.quickSendPhotoId = null
+                        reviewStartIndex = idx
                         isReviewing = true
                     },
                     onRetake = {
-                        val p = quickSendPhoto!!
-                        quickSendPhoto = null
-                        capturedPhotos.removeAll { it.file.absolutePath == p.file.absolutePath }
-                        p.file.delete()
+                        vm.deleteSessionPhotoById(quickSendPhoto.id)
                     }
                 )
             }
         }
     }
 
-    // 7. Dialog Xem ảnh vừa chụp, Sửa (Xoay, Cắt viền, Đổi bộ lọc) hoặc Xóa
+    // 7. Dialog Xem ảnh vừa chụp, Sửa (Xoay, Cắt viền, Đổi bộ lọc không phá hủy) hoặc Xóa
     if (isReviewing && capturedPhotos.isNotEmpty()) {
         SessionReviewDialog(
             photos = capturedPhotos,
             initialIndex = reviewStartIndex,
             onDismiss = { isReviewing = false },
-            onRotate = { idx ->
-                val cur = capturedPhotos[idx]
-                capturedPhotos[idx] = cur.copy(rotation = (cur.rotation + 90) % 360)
-            },
+            onRotate = { idx -> vm.rotateSessionPhoto(idx) },
             onCrop = { idx ->
-                val cur = capturedPhotos[idx]
-                scope.launch(Dispatchers.Default) {
-                    DocumentCropper.processFile(cur.file, filter = cur.filter)
-                    withContext(Dispatchers.Main) {
-                        capturedPhotos[idx] = cur.copy(id = UUID.randomUUID().toString())
-                        Toast.makeText(context, "Đã tự động cắt và nắn phẳng trang ${idx + 1}", Toast.LENGTH_SHORT).show()
-                    }
+                vm.recropSessionPhoto(idx) { cropped ->
+                    showStatusPill(
+                        if (cropped) "Đã cắt và nắn phẳng trang ${idx + 1}"
+                        else "Không thấy mép giấy rõ — giữ nguyên toàn khung"
+                    )
                 }
             },
-            onApplyFilter = { idx, filter ->
-                val cur = capturedPhotos[idx]
-                capturedPhotos[idx] = cur.copy(filter = filter, id = UUID.randomUUID().toString())
-                scope.launch(Dispatchers.Default) {
-                    DocumentCropper.filterFile(cur.file, filter)
-                    withContext(Dispatchers.Main) {
-                        capturedPhotos[idx] = cur.copy(id = UUID.randomUUID().toString())
-                    }
-                }
-            },
+            onApplyFilter = { idx, filter -> vm.applySessionFilter(idx, filter) },
             onDelete = { idx ->
-                val removed = capturedPhotos.removeAt(idx)
-                removed.file.delete()
-                if (capturedPhotos.isEmpty()) {
-                    isReviewing = false
-                }
+                vm.deleteSessionPhoto(idx)
+                if (capturedPhotos.isEmpty()) isReviewing = false
             },
             onFinish = {
                 isReviewing = false
-                onFinishScan(capturedPhotos.toList(), QuickSendAction.NONE)
+                onFinishAndSend(QuickSendAction.NONE, null)
             },
             onSendPdf = {
                 isReviewing = false
-                onFinishScan(capturedPhotos.toList(), QuickSendAction.SEND_PDF)
-            },
-            onSendImages = {
-                isReviewing = false
-                onFinishScan(capturedPhotos.toList(), QuickSendAction.SEND_IMAGES)
+                onFinishAndSend(QuickSendAction.SEND_PDF, null)
             }
         )
     }
 }
 
+private fun applyFlashMode(mode: CameraFlashMode, camera: Camera?, imageCapture: ImageCapture) {
+    when (mode) {
+        CameraFlashMode.OFF -> {
+            camera?.cameraControl?.enableTorch(false)
+            imageCapture.flashMode = ImageCapture.FLASH_MODE_OFF
+        }
+        CameraFlashMode.ON -> {
+            camera?.cameraControl?.enableTorch(true)
+            imageCapture.flashMode = ImageCapture.FLASH_MODE_OFF
+        }
+        CameraFlashMode.AUTO -> {
+            camera?.cameraControl?.enableTorch(false)
+            imageCapture.flashMode = ImageCapture.FLASH_MODE_AUTO
+        }
+    }
+}
+
 // =========================================================================
-// CÂN BẰNG ĐIỆN THOẠI (Bong bóng nước + Dấu cộng tâm màu xanh)
+// MÀN HÌNH XIN QUYỀN CAMERA (KÈM NÚT MỞ CÀI ĐẶT KHI TỪ CHỐI VĨNH VIỄN)
 // =========================================================================
 @Composable
-private fun LevelIndicatorOverlay(
+private fun CameraPermissionFallback(
+    deniedBefore: Boolean,
+    onRequestAgain: () -> Unit,
+    onOpenSettings: () -> Unit,
+    onClose: () -> Unit
+) {
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color.Black)
+            .padding(28.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+            Icon(
+                painter = painterResource(R.drawable.ic_camera),
+                contentDescription = null,
+                tint = Color(0xFF00BFA5),
+                modifier = Modifier.size(48.dp)
+            )
+            Spacer(Modifier.height(14.dp))
+            Text(
+                text = if (deniedBefore) "ScanVL cần quyền Camera để quét tài liệu" else "Đang yêu cầu quyền Camera…",
+                color = Color.White,
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.SemiBold,
+                textAlign = TextAlign.Center
+            )
+            if (deniedBefore) {
+                Spacer(Modifier.height(8.dp))
+                Text(
+                    text = "Ứng dụng hoạt động 100% offline trên máy, chỉ sử dụng Camera khi bạn mở màn hình quét.",
+                    color = Color.White.copy(alpha = 0.7f),
+                    style = MaterialTheme.typography.bodySmall,
+                    textAlign = TextAlign.Center
+                )
+                Spacer(Modifier.height(20.dp))
+                Button(
+                    onClick = onRequestAgain,
+                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF00BFA5)),
+                    shape = RoundedCornerShape(14.dp)
+                ) {
+                    Text("Cấp quyền Camera", color = Color.White, fontWeight = FontWeight.Bold)
+                }
+                Spacer(Modifier.height(8.dp))
+                OutlinedButton(
+                    onClick = onOpenSettings,
+                    shape = RoundedCornerShape(14.dp)
+                ) {
+                    Text("Mở Cài đặt ứng dụng", color = Color.White)
+                }
+                Spacer(Modifier.height(6.dp))
+                TextButton(onClick = onClose) {
+                    Text("Về danh sách tài liệu", color = Color.White.copy(alpha = 0.75f))
+                }
+            }
+        }
+    }
+}
+
+// =========================================================================
+// LỚP CÂN BẰNG ĐIỆN THOẠI & AUTO-SNAP CÔ LẬP (KHÔNG RECOMPOSE MÀN HÌNH CHÍNH)
+// =========================================================================
+@Composable
+private fun LevelAndAutoSnapLayer(
+    showIndicator: Boolean,
+    autoSnapEnabled: Boolean,
+    cameraActive: Boolean,
+    onAutoSnap: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val sensorNeeded = cameraActive && (showIndicator || autoSnapEnabled)
+    if (!sensorNeeded) return
+
+    val haptic = LocalHapticFeedback.current
+    val levelState by rememberDeviceLevel(enabled = sensorNeeded)
+
+    // Rung phản hồi nhẹ 1 lần khi vừa đạt cân bằng
+    var wasBalanced by remember { mutableStateOf(false) }
+    LaunchedEffect(levelState.isBalanced) {
+        if (levelState.isBalanced && !wasBalanced) {
+            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+        }
+        wasBalanced = levelState.isBalanced
+    }
+
+    // Auto-Snap chống chụp lặp vô hạn: yêu cầu máy phải cân bằng + đứng yên ≥ 500ms
+    // và sau khi chụp cần có dịch chuyển nhẹ (> 3°) hoặc đợi chuyển trang trước lần chụp tiếp theo
+    var armedForNextSnap by remember { mutableStateOf(true) }
+    var lastSnapTime by remember { mutableLongStateOf(0L) }
+
+    LaunchedEffect(levelState.tiltAngle, autoSnapEnabled) {
+        if (!autoSnapEnabled) {
+            armedForNextSnap = true
+        } else if (!armedForNextSnap && levelState.tiltAngle > 4.5f) {
+            armedForNextSnap = true
+        }
+    }
+
+    LaunchedEffect(levelState.isBalanced, levelState.isSteady, autoSnapEnabled, armedForNextSnap, cameraActive) {
+        if (!autoSnapEnabled || !cameraActive || !armedForNextSnap) return@LaunchedEffect
+        if (levelState.isBalanced && levelState.isSteady) {
+            delay(500)
+            val now = SystemClock.elapsedRealtime()
+            if (levelState.isBalanced && levelState.isSteady && now - lastSnapTime >= 2000L) {
+                lastSnapTime = now
+                armedForNextSnap = false
+                onAutoSnap()
+            }
+        }
+    }
+
+    if (showIndicator) {
+        CompactLevelIndicator(levelState = levelState, modifier = modifier)
+    }
+}
+
+/**
+ * Chỉ báo cân bằng gộp gọn (1 vị trí duy nhất, sửa chính xác đơn vị dp -> px theo màn hình).
+ */
+@Composable
+private fun CompactLevelIndicator(
     levelState: DeviceLevelState,
     modifier: Modifier = Modifier
 ) {
-    val ringColor = if (levelState.isBalanced) Color(0xFF00E676) else Color.White.copy(alpha = 0.8f)
+    val ringColor = if (levelState.isBalanced) Color(0xFF00E676) else Color.White.copy(alpha = 0.78f)
     val crossColor = if (levelState.isBalanced) Color(0xFF00E676) else Color(0xFF00BFA5)
+    val maxOffsetPx = with(LocalDensity.current) { 21.dp.toPx() }
 
-    Box(
-        modifier = modifier
-            .size(76.dp),
-        contentAlignment = Alignment.Center
+    Column(
+        modifier = modifier,
+        horizontalAlignment = Alignment.CenterHorizontally
     ) {
-        // Vòng tròn ngoài & Dấu cộng trung tâm
-        Canvas(modifier = Modifier.fillMaxSize()) {
-            val center = Offset(size.width / 2f, size.height / 2f)
-            val radius = size.minDimension / 2f - 4f
+        Box(
+            modifier = Modifier.size(64.dp),
+            contentAlignment = Alignment.Center
+        ) {
+            Canvas(modifier = Modifier.fillMaxSize()) {
+                val center = Offset(size.width / 2f, size.height / 2f)
+                val radius = size.minDimension / 2f - 2.dp.toPx()
+                drawCircle(
+                    color = ringColor,
+                    radius = radius,
+                    style = Stroke(width = 1.8.dp.toPx())
+                )
+                val crossSize = 8.dp.toPx()
+                drawLine(crossColor, Offset(center.x - crossSize, center.y), Offset(center.x + crossSize, center.y), strokeWidth = 1.8.dp.toPx())
+                drawLine(crossColor, Offset(center.x, center.y - crossSize), Offset(center.x, center.y + crossSize), strokeWidth = 1.8.dp.toPx())
+            }
 
-            // Vòng tròn ngoài
-            drawCircle(
-                color = ringColor,
-                radius = radius,
-                style = androidx.compose.ui.graphics.drawscope.Stroke(width = 2.dp.toPx())
-            )
-
-            // Dấu cộng trung tâm
-            val crossSize = 10.dp.toPx()
-            drawLine(
-                color = crossColor,
-                start = Offset(center.x - crossSize, center.y),
-                end = Offset(center.x + crossSize, center.y),
-                strokeWidth = 2.dp.toPx()
-            )
-            drawLine(
-                color = crossColor,
-                start = Offset(center.x, center.y - crossSize),
-                end = Offset(center.x, center.y + crossSize),
-                strokeWidth = 2.dp.toPx()
+            Box(
+                modifier = Modifier
+                    .offset {
+                        IntOffset(
+                            (levelState.bubbleX * maxOffsetPx).roundToInt(),
+                            (levelState.bubbleY * maxOffsetPx).roundToInt()
+                        )
+                    }
+                    .size(14.dp)
+                    .clip(CircleShape)
+                    .background(if (levelState.isBalanced) Color(0xFF00E676) else Color.White.copy(alpha = 0.9f))
+                    .border(
+                        width = 1.dp,
+                        color = if (levelState.isBalanced) Color.White else Color.Black.copy(alpha = 0.4f),
+                        shape = CircleShape
+                    )
             )
         }
 
-        // Bóng nước di chuyển theo độ nghiêng
-        val maxOffsetPx = 28.dp
-        val bubbleOffsetXPx = (levelState.bubbleX * maxOffsetPx.value)
-        val bubbleOffsetYPx = (levelState.bubbleY * maxOffsetPx.value)
+        Spacer(Modifier.height(4.dp))
+        Surface(
+            shape = RoundedCornerShape(10.dp),
+            color = if (levelState.isBalanced) Color(0xCC00BFA5) else Color.Black.copy(alpha = 0.55f)
+        ) {
+            Text(
+                text = "${levelState.tiltAngle.roundToInt()}°",
+                color = Color.White,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.Bold,
+                modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
+            )
+        }
+    }
+}
 
-        Box(
-            modifier = Modifier
-                .offset { IntOffset(bubbleOffsetXPx.roundToInt(), bubbleOffsetYPx.roundToInt()) }
-                .size(16.dp)
-                .clip(CircleShape)
-                .background(if (levelState.isBalanced) Color(0xFF00E676) else Color.White.copy(alpha = 0.9f))
-                .border(
-                    width = 1.dp,
-                    color = if (levelState.isBalanced) Color.White else Color.Black.copy(alpha = 0.4f),
-                    shape = CircleShape
-                )
+// =========================================================================
+// VÒNG LẤY NÉT KHI CHẠM (TAP-TO-FOCUS)
+// =========================================================================
+@Composable
+private fun FocusRingOverlay(center: Offset, modifier: Modifier = Modifier) {
+    Canvas(modifier = modifier) {
+        drawCircle(
+            color = Color(0xFF00E676),
+            radius = 28.dp.toPx(),
+            center = center,
+            style = Stroke(width = 2.dp.toPx())
         )
     }
 }
 
-@Composable
-private fun TiltAngleGauge(
-    tiltAngle: Float,
-    isBalanced: Boolean,
-    modifier: Modifier = Modifier
-) {
-    Surface(
-        shape = RoundedCornerShape(12.dp),
-        color = if (isBalanced) Color(0xCC00BFA5) else Color.Black.copy(alpha = 0.55f),
-        modifier = modifier
-    ) {
-        Row(
-            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Box(
-                modifier = Modifier
-                    .size(8.dp)
-                    .clip(CircleShape)
-                    .background(if (isBalanced) Color(0xFF00E676) else Color(0xFFFF5252))
-            )
-            Spacer(Modifier.width(6.dp))
-            Text(
-                text = "${tiltAngle.roundToInt()}°",
-                color = Color.White,
-                fontSize = 12.sp,
-                fontWeight = FontWeight.Bold
-            )
-        }
-    }
-}
-
 // =========================================================================
-// TOP CAMERA BAR
+// TOP CAMERA BAR (TỐI GIẢN: X — Flash | Bộ lọc | Menu)
 // =========================================================================
 @Composable
 private fun TopCameraBar(
     flashMode: CameraFlashMode,
-    isHdMode: Boolean,
     showMoreMenu: Boolean,
     showLevelIndicator: Boolean,
     isShutterSoundEnabled: Boolean,
@@ -722,7 +947,6 @@ private fun TopCameraBar(
     selectedFilter: DocumentFilter,
     onClose: () -> Unit,
     onToggleFlash: () -> Unit,
-    onToggleHd: () -> Unit,
     onToggleMoreMenu: () -> Unit,
     onToggleLevel: () -> Unit,
     onToggleSound: () -> Unit,
@@ -734,7 +958,7 @@ private fun TopCameraBar(
         modifier = Modifier
             .fillMaxWidth()
             .statusBarsPadding()
-            .padding(horizontal = 10.dp, vertical = 8.dp),
+            .padding(horizontal = 8.dp, vertical = 6.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.SpaceBetween
     ) {
@@ -743,45 +967,50 @@ private fun TopCameraBar(
         }
 
         Row(verticalAlignment = Alignment.CenterVertically) {
-            // Flash
+            // Flash (OFF / ON / AUTO chuẩn)
             IconButton(onClick = onToggleFlash) {
-                val icon = when (flashMode) {
-                    CameraFlashMode.OFF -> Icons.Default.FlashOff
-                    CameraFlashMode.ON -> Icons.Default.FlashOn
-                    CameraFlashMode.AUTO -> Icons.Default.FlashAuto
+                val iconRes = when (flashMode) {
+                    CameraFlashMode.OFF -> R.drawable.ic_flash_off
+                    CameraFlashMode.ON -> R.drawable.ic_flash_on
+                    CameraFlashMode.AUTO -> R.drawable.ic_flash_auto
                 }
-                Icon(icon, contentDescription = "Flash", tint = if (flashMode != CameraFlashMode.OFF) Color(0xFFFFEB3B) else Color.White)
-            }
-
-            // Bộ lọc / Làm đẹp (Bấm đổi nhanh Gốc -> Tài liệu -> Đen trắng)
-            IconButton(onClick = onCycleFilter) {
                 Icon(
-                    Icons.Default.AutoAwesome,
-                    contentDescription = "Bộ lọc: ${selectedFilter.label}",
-                    tint = if (selectedFilter != DocumentFilter.ORIGINAL) Color(0xFF00BFA5) else Color.White
+                    painter = painterResource(iconRes),
+                    contentDescription = "Flash",
+                    tint = if (flashMode != CameraFlashMode.OFF) Color(0xFFFFEB3B) else Color.White,
+                    modifier = Modifier.size(24.dp)
                 )
             }
 
-            // HD Button
+            // Nút đổi nhanh Bộ lọc (hiện nhãn nhỏ rõ ràng đang dùng lọc nào)
             Surface(
-                shape = RoundedCornerShape(6.dp),
-                color = if (isHdMode) Color(0xFF00BFA5) else Color.White.copy(alpha = 0.3f),
+                shape = RoundedCornerShape(14.dp),
+                color = if (selectedFilter != DocumentFilter.ORIGINAL) Color(0x5500BFA5) else Color.Black.copy(alpha = 0.4f),
                 modifier = Modifier
-                    .clip(RoundedCornerShape(6.dp))
-                    .clickable(onClick = onToggleHd)
-                    .padding(horizontal = 6.dp, vertical = 4.dp)
+                    .clip(RoundedCornerShape(14.dp))
+                    .clickable(onClick = onCycleFilter)
             ) {
-                Text(
-                    text = "HD",
-                    color = Color.White,
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.Bold
-                )
+                Row(
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(
+                        painter = painterResource(R.drawable.ic_filter_magic),
+                        contentDescription = "Bộ lọc",
+                        tint = if (selectedFilter != DocumentFilter.ORIGINAL) Color(0xFF00E676) else Color.White,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Spacer(Modifier.width(4.dp))
+                    Text(
+                        text = selectedFilter.label,
+                        color = Color.White,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
             }
 
-            Spacer(Modifier.width(4.dp))
-
-            // More Menu (...)
+            // Menu cài đặt gọn
             Box {
                 IconButton(onClick = onToggleMoreMenu) {
                     Icon(Icons.Default.MoreVert, contentDescription = "Cài đặt máy ảnh", tint = Color.White)
@@ -791,49 +1020,20 @@ private fun TopCameraBar(
                     onDismissRequest = onToggleMoreMenu
                 ) {
                     DropdownMenuItem(
-                        text = {
-                            Text(if (isShutterSoundEnabled) "🔊 Âm thanh khi chụp: Bật" else "🔇 Âm thanh khi chụp: Đã tắt")
-                        },
-                        onClick = {
-                            onToggleSound()
-                            onToggleMoreMenu()
-                        }
+                        text = { Text(if (isShutterSoundEnabled) "Âm thanh chụp: Bật" else "Âm thanh chụp: Im lặng") },
+                        onClick = { onToggleSound(); onToggleMoreMenu() }
                     )
                     DropdownMenuItem(
-                        text = {
-                            Text(if (isAutoCropEnabled) "✂️ Tự động cắt viền: Bật" else "✂️ Tự động cắt viền: Tắt")
-                        },
-                        onClick = {
-                            onToggleAutoCrop()
-                            onToggleMoreMenu()
-                        }
+                        text = { Text(if (isAutoCropEnabled) "Tự động cắt viền: Bật" else "Tự động cắt viền: Tắt") },
+                        onClick = { onToggleAutoCrop(); onToggleMoreMenu() }
                     )
                     DropdownMenuItem(
-                        text = {
-                            Text(if (showLevelIndicator) "🎯 Cân bằng điện thoại: Bật" else "🎯 Cân bằng điện thoại: Tắt")
-                        },
-                        onClick = {
-                            onToggleLevel()
-                            onToggleMoreMenu()
-                        }
+                        text = { Text(if (showLevelIndicator) "Cân bằng điện thoại: Bật" else "Cân bằng điện thoại: Tắt") },
+                        onClick = { onToggleLevel(); onToggleMoreMenu() }
                     )
                     DropdownMenuItem(
-                        text = {
-                            Text(if (isAutoSnapLevelEnabled) "⚡ Tự chụp khi cân bằng: Bật" else "⚡ Tự chụp khi cân bằng: Tắt")
-                        },
-                        onClick = {
-                            onToggleAutoSnapLevel()
-                            onToggleMoreMenu()
-                        }
-                    )
-                    DropdownMenuItem(
-                        text = {
-                            Text("🎨 Bộ lọc: ${selectedFilter.label} (Chạm để đổi)")
-                        },
-                        onClick = {
-                            onCycleFilter()
-                            onToggleMoreMenu()
-                        }
+                        text = { Text(if (isAutoSnapLevelEnabled) "Tự chụp khi cân bằng: Bật" else "Tự chụp khi cân bằng: Tắt") },
+                        onClick = { onToggleAutoSnapLevel(); onToggleMoreMenu() }
                     )
                 }
             }
@@ -842,7 +1042,7 @@ private fun TopCameraBar(
 }
 
 // =========================================================================
-// THANH GỬI NHANH 1 CHẠM (CHO CHẾ ĐỘ CHỤP ĐƠN - ZERO-LATENCY UX)
+// THANH GỬI NHANH 1 CHẠM CHO CHẾ ĐỘ CHỤP ĐƠN (2 CHẠM: CHỤP -> GỬI)
 // =========================================================================
 @Composable
 private fun QuickSendSheet(
@@ -852,6 +1052,17 @@ private fun QuickSendSheet(
     onEdit: () -> Unit,
     onRetake: () -> Unit
 ) {
+    val context = LocalContext.current
+    val cacheKey = "q_${photo.id}_${photo.revision}"
+    val thumbReq = remember(photo.file.absolutePath, cacheKey) {
+        ImageRequest.Builder(context)
+            .data(photo.file)
+            .memoryCacheKey(cacheKey)
+            .diskCacheKey(cacheKey)
+            .crossfade(false)
+            .build()
+    }
+
     Surface(
         color = Color(0xFF1E1E1E),
         shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp),
@@ -866,7 +1077,6 @@ private fun QuickSendSheet(
                 .padding(horizontal = 20.dp, vertical = 14.dp),
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
-            // Thanh gạt nhỏ
             Box(
                 modifier = Modifier
                     .size(width = 38.dp, height = 4.dp)
@@ -880,7 +1090,6 @@ private fun QuickSendSheet(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                // Mini preview của ảnh vừa chụp
                 Box(
                     modifier = Modifier
                         .size(width = 50.dp, height = 66.dp)
@@ -889,7 +1098,7 @@ private fun QuickSendSheet(
                         .clickable(onClick = onEdit)
                 ) {
                     AsyncImage(
-                        model = photo.file,
+                        model = thumbReq,
                         contentDescription = null,
                         contentScale = ContentScale.Crop,
                         modifier = Modifier
@@ -902,13 +1111,13 @@ private fun QuickSendSheet(
 
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = "Đã quét 1 trang",
+                        text = if (photo.isProcessing) "Đang căn viền & lọc ảnh…" else "Đã quét 1 trang",
                         color = Color.White,
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.Bold
                     )
                     Text(
-                        text = "Bộ lọc: ${photo.filter.label} • 2 chạm là gửi",
+                        text = "Bộ lọc: ${photo.filter.label} · 1 chạm gửi ngay",
                         color = Color(0xFF00BFA5),
                         style = MaterialTheme.typography.bodySmall
                     )
@@ -917,7 +1126,6 @@ private fun QuickSendSheet(
 
             Spacer(Modifier.height(14.dp))
 
-            // 2 Nút gửi lớn 1 chạm
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(10.dp)
@@ -930,9 +1138,9 @@ private fun QuickSendSheet(
                         .weight(1f)
                         .height(48.dp)
                 ) {
-                    Icon(Icons.Default.PictureAsPdf, contentDescription = null, tint = Color.White, modifier = Modifier.size(18.dp))
+                    Icon(painter = painterResource(R.drawable.ic_pdf), contentDescription = null, tint = Color.White, modifier = Modifier.size(18.dp))
                     Spacer(Modifier.width(6.dp))
-                    Text("⚡ Gửi PDF", fontWeight = FontWeight.Bold, color = Color.White)
+                    Text("Gửi PDF", fontWeight = FontWeight.Bold, color = Color.White)
                 }
 
                 FilledTonalButton(
@@ -946,15 +1154,14 @@ private fun QuickSendSheet(
                         .weight(1f)
                         .height(48.dp)
                 ) {
-                    Icon(Icons.Default.Image, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Icon(painter = painterResource(R.drawable.ic_image), contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(Modifier.width(6.dp))
-                    Text("⚡ Gửi Ảnh", fontWeight = FontWeight.Bold)
+                    Text("Gửi Ảnh", fontWeight = FontWeight.Bold)
                 }
             }
 
-            Spacer(Modifier.height(8.dp))
+            Spacer(Modifier.height(6.dp))
 
-            // Hàng nút phụ: [Chụp lại] & [Chỉnh sửa]
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -967,7 +1174,7 @@ private fun QuickSendSheet(
                 }
 
                 TextButton(onClick = onEdit) {
-                    Icon(Icons.Default.Crop, contentDescription = null, tint = Color(0xFF00BFA5), modifier = Modifier.size(16.dp))
+                    Icon(painter = painterResource(R.drawable.ic_crop), contentDescription = null, tint = Color(0xFF00BFA5), modifier = Modifier.size(16.dp))
                     Spacer(Modifier.width(4.dp))
                     Text("Chỉnh sửa / Cắt", color = Color(0xFF00BFA5))
                 }
@@ -977,7 +1184,8 @@ private fun QuickSendSheet(
 }
 
 // =========================================================================
-// BOTTOM CONTROLS BAR: Mode Tabs, Shutter, Thumbnail [Sửa đổi], [Hoàn thành]
+// BOTTOM CONTROLS BAR: VỊ TRÍ NÚT CHỤP CỐ ĐỊNH 100% — KHÔNG NHẢY LAYOUT
+// Trái: Thumbnail + Badge đỏ + "Sửa đổi" | Giữa: Nút Chụp | Phải: Nút "Hoàn thành"
 // =========================================================================
 @Composable
 private fun BottomControlsBar(
@@ -992,16 +1200,19 @@ private fun BottomControlsBar(
     onFinish: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val context = LocalContext.current
+
     Column(
         modifier = modifier
             .fillMaxWidth()
+            .background(Color.Black.copy(alpha = 0.55f))
             .navigationBarsPadding()
-            .padding(bottom = 16.dp),
+            .padding(top = 10.dp, bottom = 18.dp),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
         // Tab chọn: [Chụp đơn] | [Hàng loạt]
         Row(
-            modifier = Modifier.padding(bottom = 20.dp),
+            modifier = Modifier.padding(bottom = 14.dp),
             horizontalArrangement = Arrangement.spacedBy(28.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
@@ -1017,86 +1228,57 @@ private fun BottomControlsBar(
             )
         }
 
-        // Hàng nút chính: [Retake/Undo] [Nút Chụp] [Thumbnail + Sửa đổi / Hoàn thành]
+        // Hàng nút chính chiều cao CỐ ĐỊNH -> Nút Chụp không bao giờ dịch chuyển khi chụp trang 1, 2, 3...
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 24.dp),
+                .height(84.dp)
+                .padding(horizontal = 20.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
-            // Nút bên trái (Quay lại / Undo)
+            // CỤM BÊN TRÁI: Thumbnail ảnh vừa chụp + Badge số trang + nhãn "Sửa đổi"
             Box(
-                modifier = Modifier.size(56.dp),
-                contentAlignment = Alignment.Center
-            ) {
-                IconButton(
-                    onClick = {
-                        if (capturedCount > 0) onOpenReview()
-                    },
-                    enabled = capturedCount > 0
-                ) {
-                    Icon(
-                        Icons.Default.Refresh,
-                        contentDescription = "Xem lại",
-                        tint = if (capturedCount > 0) Color.White else Color.White.copy(alpha = 0.3f),
-                        modifier = Modifier.size(28.dp)
-                    )
-                }
-            }
-
-            // Nút Chụp chính ở giữa (Vòng tròn ngoài ngọc lam, nút trong trắng)
-            Box(
-                modifier = Modifier
-                    .size(80.dp)
-                    .scale(shutterScale)
-                    .clip(CircleShape)
-                    .border(width = 4.dp, color = Color(0xFF00BFA5), shape = CircleShape)
-                    .clickable(enabled = !isShooting, onClick = onShutterClick),
-                contentAlignment = Alignment.Center
-            ) {
-                Box(
-                    modifier = Modifier
-                        .size(62.dp)
-                        .clip(CircleShape)
-                        .background(Color.White)
-                )
-            }
-
-            // Cụm bên phải: Thumbnail + Badge đỏ + Nút "Sửa đổi" & Nút "Hoàn thành"
-            Box(
-                modifier = Modifier.size(width = 84.dp, height = 76.dp),
-                contentAlignment = Alignment.CenterEnd
+                modifier = Modifier.width(96.dp),
+                contentAlignment = Alignment.CenterStart
             ) {
                 if (capturedCount > 0 && latestPhoto != null) {
+                    val cacheKey = "b_${latestPhoto.id}_${latestPhoto.revision}"
+                    val thumbReq = remember(latestPhoto.file.absolutePath, cacheKey) {
+                        ImageRequest.Builder(context)
+                            .data(latestPhoto.file)
+                            .memoryCacheKey(cacheKey)
+                            .diskCacheKey(cacheKey)
+                            .crossfade(false)
+                            .build()
+                    }
                     Column(
                         horizontalAlignment = Alignment.CenterHorizontally,
                         modifier = Modifier.clickable(onClick = onOpenReview)
                     ) {
-                        // Thumbnail có badge đếm số trang đỏ
-                        Box(
-                            modifier = Modifier
-                                .size(width = 44.dp, height = 44.dp)
-                                .clip(RoundedCornerShape(6.dp))
-                                .background(Color.DarkGray)
-                        ) {
-                            AsyncImage(
-                                model = latestPhoto.file,
-                                contentDescription = "Xem ảnh vừa chụp",
-                                contentScale = ContentScale.Crop,
+                        Box(modifier = Modifier.size(48.dp)) {
+                            Box(
                                 modifier = Modifier
-                                    .fillMaxSize()
-                                    .graphicsLayer { rotationZ = latestPhoto.rotation.toFloat() }
-                            )
-
-                            // Badge đỏ đếm số ảnh
+                                    .size(44.dp)
+                                    .align(Alignment.BottomStart)
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .background(Color.DarkGray)
+                            ) {
+                                AsyncImage(
+                                    model = thumbReq,
+                                    contentDescription = "Xem ảnh vừa chụp",
+                                    contentScale = ContentScale.Crop,
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .graphicsLayer { rotationZ = latestPhoto.rotation.toFloat() }
+                                )
+                            }
                             Surface(
                                 shape = CircleShape,
                                 color = Color(0xFFFF5252),
                                 modifier = Modifier
                                     .align(Alignment.TopEnd)
-                                    .offset(x = 4.dp, y = (-4).dp)
-                                    .size(18.dp)
+                                    .size(20.dp)
                             ) {
                                 Box(contentAlignment = Alignment.Center) {
                                     Text(
@@ -1109,48 +1291,62 @@ private fun BottomControlsBar(
                             }
                         }
 
-                        Spacer(Modifier.height(4.dp))
-
-                        // Nhãn "Sửa đổi" nền ngọc lam
+                        Spacer(Modifier.height(3.dp))
                         Surface(
                             shape = RoundedCornerShape(4.dp),
-                            color = Color(0xFF00BFA5),
-                            modifier = Modifier.padding(top = 2.dp)
+                            color = Color(0xFF00BFA5)
                         ) {
                             Text(
                                 text = "Sửa đổi",
                                 color = Color.White,
                                 fontSize = 10.sp,
                                 fontWeight = FontWeight.Bold,
-                                modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.dp)
+                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp)
                             )
                         }
                     }
                 }
             }
-        }
 
-        // Nút "Hoàn thành" ngọc lam (khi đã có ít nhất 1 ảnh chụp)
-        AnimatedVisibility(
-            visible = capturedCount > 0,
-            enter = fadeIn(),
-            exit = fadeOut()
-        ) {
-            Surface(
-                shape = RoundedCornerShape(12.dp),
-                color = Color(0xFF00BFA5),
+            // NÚT CHỤP CHÍNH Ở GIỮA (CỐ ĐỊNH TUYỆT ĐỐI)
+            Box(
                 modifier = Modifier
-                    .padding(top = 16.dp)
-                    .clip(RoundedCornerShape(12.dp))
-                    .clickable(onClick = onFinish)
+                    .size(78.dp)
+                    .scale(shutterScale)
+                    .clip(CircleShape)
+                    .border(width = 4.dp, color = Color(0xFF00BFA5), shape = CircleShape)
+                    .clickable(enabled = !isShooting, onClick = onShutterClick),
+                contentAlignment = Alignment.Center
             ) {
-                Text(
-                    text = "Hoàn thành (${capturedCount})",
-                    color = Color.White,
-                    fontWeight = FontWeight.Bold,
-                    fontSize = 14.sp,
-                    modifier = Modifier.padding(horizontal = 24.dp, vertical = 10.dp)
+                Box(
+                    modifier = Modifier
+                        .size(60.dp)
+                        .clip(CircleShape)
+                        .background(Color.White)
                 )
+            }
+
+            // CỤM BÊN PHẢI: Nút "Hoàn thành" màu ngọc lam (dễ chạm 1 tay bằng ngón cái phải)
+            Box(
+                modifier = Modifier.width(96.dp),
+                contentAlignment = Alignment.CenterEnd
+            ) {
+                if (capturedCount > 0) {
+                    Button(
+                        onClick = onFinish,
+                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF00BFA5)),
+                        shape = RoundedCornerShape(10.dp),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp)
+                    ) {
+                        Text(
+                            text = "Xong ($capturedCount)",
+                            color = Color.White,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 13.sp,
+                            maxLines = 1
+                        )
+                    }
+                }
             }
         }
     }
@@ -1185,18 +1381,17 @@ private fun CameraTabItem(
 }
 
 // =========================================================================
-// HELPER: Chụp ảnh bằng CameraX ImageCapture và lưu file
+// HELPER: Chụp ảnh bằng CameraX ImageCapture và lưu vào thư mục cache thống nhất
 // =========================================================================
 private fun takePhoto(
     context: Context,
+    sessionDir: File,
     imageCapture: ImageCapture,
     onSuccess: (File) -> Unit,
     onError: (Exception) -> Unit
 ) {
-    val dir = File(context.cacheDir, "scan_session").apply { if (!exists()) mkdirs() }
     val timeStamp = SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.US).format(Date())
-    val photoFile = File(dir, "SCAN_${timeStamp}.jpg")
-
+    val photoFile = File(sessionDir, "SCAN_${timeStamp}.jpg")
     val outputOptions = ImageCapture.OutputFileOptions.Builder(photoFile).build()
 
     imageCapture.takePicture(
@@ -1215,37 +1410,38 @@ private fun takePhoto(
 }
 
 // =========================================================================
-// KHUNG VIỀN NHẬN DIỆN TÀI LIỆU THỜI GIAN THỰC (REAL-TIME DOCUMENT FRAME)
+// KHUNG VIỀN NHẬN DIỆN TÀI LIỆU THỜI GIAN THỰC (TỈ LỆ ĐỘNG 1:1)
 // =========================================================================
 @Composable
 private fun LiveDocumentFrameOverlay(
     cornersNorm: DocumentCornersNorm?,
     modifier: Modifier = Modifier
 ) {
-    val target = cornersNorm ?: remember { DocumentCornersNorm.defaultGuide() }
+    val target = cornersNorm ?: remember { DocumentCornersNorm.notDetected() }
+    val isDetected = target.isDetected
 
-    val tlX by animateFloatAsState(target.topLeft.x, tween(90), label = "tlX")
-    val tlY by animateFloatAsState(target.topLeft.y, tween(90), label = "tlY")
-    val trX by animateFloatAsState(target.topRight.x, tween(90), label = "trX")
-    val trY by animateFloatAsState(target.topRight.y, tween(90), label = "trY")
-    val brX by animateFloatAsState(target.bottomRight.x, tween(90), label = "brX")
-    val brY by animateFloatAsState(target.bottomRight.y, tween(90), label = "brY")
-    val blX by animateFloatAsState(target.bottomLeft.x, tween(90), label = "blX")
-    val blY by animateFloatAsState(target.bottomLeft.y, tween(90), label = "blY")
+    val tlX by animateFloatAsState(target.topLeft.x, tween(80), label = "tlX")
+    val tlY by animateFloatAsState(target.topLeft.y, tween(80), label = "tlY")
+    val trX by animateFloatAsState(target.topRight.x, tween(80), label = "trX")
+    val trY by animateFloatAsState(target.topRight.y, tween(80), label = "trY")
+    val brX by animateFloatAsState(target.bottomRight.x, tween(80), label = "brX")
+    val brY by animateFloatAsState(target.bottomRight.y, tween(80), label = "brY")
+    val blX by animateFloatAsState(target.bottomLeft.x, tween(80), label = "blX")
+    val blY by animateFloatAsState(target.bottomLeft.y, tween(80), label = "blY")
 
-    val isDetected = cornersNorm?.isDetected == true
-    val frameColor = if (isDetected) Color(0xFF00BFA5) else Color.White.copy(alpha = 0.35f)
-    val cornerColor = if (isDetected) Color(0xFF00E676) else Color.White.copy(alpha = 0.75f)
-    val fillColor = if (isDetected) Color(0x2800BFA5) else Color.Transparent
+    val frameColor = Color(0xFF00BFA5)
+    val cornerColor = if (isDetected) Color(0xFF00E676) else Color.White.copy(alpha = 0.55f)
+    val fillColor = Color(0x2600BFA5)
 
     Canvas(modifier = modifier) {
         val w = size.width
         val h = size.height
+        if (w <= 0f || h <= 0f) return@Canvas
 
-        // Quy đổi tọa độ từ Camera sang màn hình chính xác theo ScaleType.FILL_CENTER
-        val camW = 480f
-        val camH = 640f
-        val camAspect = camW / camH // 0.75 (Tỉ lệ ảnh camera sau khi xoay về Portrait)
+        // Tính tỉ lệ động theo đúng khung hình thật của ImageAnalysis sau xoay (4:3, 16:9...)
+        val camW = target.frameWidth.toFloat().coerceAtLeast(1f)
+        val camH = target.frameHeight.toFloat().coerceAtLeast(1f)
+        val camAspect = camW / camH
         val viewAspect = w / h
 
         val scaledW: Float
@@ -1254,14 +1450,12 @@ private fun LiveDocumentFrameOverlay(
         val offY: Float
 
         if (viewAspect < camAspect) {
-            // Màn hình điện thoại hẹp và dài hơn ảnh camera -> preview khớp chiều cao, cắt 2 bên
             val scale = h / camH
             scaledW = camW * scale
             scaledH = h
             offX = -(scaledW - w) / 2f
             offY = 0f
         } else {
-            // Màn hình rộng hơn ảnh camera -> preview khớp chiều rộng, cắt trên dưới
             val scale = w / camW
             scaledW = w
             scaledH = camH * scale
@@ -1269,55 +1463,40 @@ private fun LiveDocumentFrameOverlay(
             offY = -(scaledH - h) / 2f
         }
 
-        fun mapPoint(nx: Float, ny: Float): Offset {
-            val px = nx * scaledW + offX
-            val py = ny * scaledH + offY
-            return Offset(px, py)
-        }
+        fun mapPoint(nx: Float, ny: Float): Offset = Offset(nx * scaledW + offX, ny * scaledH + offY)
 
         val p1 = mapPoint(tlX, tlY)
         val p2 = mapPoint(trX, trY)
         val p3 = mapPoint(brX, brY)
         val p4 = mapPoint(blX, blY)
 
-        val path = Path().apply {
-            moveTo(p1.x, p1.y)
-            lineTo(p2.x, p2.y)
-            lineTo(p3.x, p3.y)
-            lineTo(p4.x, p4.y)
-            close()
-        }
-
-        // 1. Phủ màu mờ vùng tài liệu khi đã khóa thành công
-        if (fillColor != Color.Transparent) {
+        // Chỉ vẽ khung kín + tô mờ khi THỰC SỰ nhận diện được tài liệu (không vẽ khung giả gây rối)
+        if (isDetected) {
+            val path = Path().apply {
+                moveTo(p1.x, p1.y)
+                lineTo(p2.x, p2.y)
+                lineTo(p3.x, p3.y)
+                lineTo(p4.x, p4.y)
+                close()
+            }
             drawPath(path, color = fillColor)
+            drawPath(path = path, color = frameColor, style = Stroke(width = 2.6.dp.toPx()))
         }
 
-        // 2. Viền khung
-        drawPath(
-            path = path,
-            color = frameColor,
-            style = Stroke(width = if (isDetected) 2.8.dp.toPx() else 1.8.dp.toPx())
-        )
-
-        // 3. 4 góc định vị (Corner Reticle Brackets)
-        val bracketLen = if (isDetected) 26.dp.toPx() else 20.dp.toPx()
-        val bracketWidth = if (isDetected) 4.5.dp.toPx() else 3.dp.toPx()
+        // 4 góc ngắm định vị
+        val bracketLen = if (isDetected) 24.dp.toPx() else 18.dp.toPx()
+        val bracketWidth = if (isDetected) 4.dp.toPx() else 2.5.dp.toPx()
         val cap = StrokeCap.Round
 
-        // Góc trên - trái
         drawLine(cornerColor, p1, Offset(p1.x + bracketLen, p1.y), strokeWidth = bracketWidth, cap = cap)
         drawLine(cornerColor, p1, Offset(p1.x, p1.y + bracketLen), strokeWidth = bracketWidth, cap = cap)
 
-        // Góc trên - phải
         drawLine(cornerColor, p2, Offset(p2.x - bracketLen, p2.y), strokeWidth = bracketWidth, cap = cap)
         drawLine(cornerColor, p2, Offset(p2.x, p2.y + bracketLen), strokeWidth = bracketWidth, cap = cap)
 
-        // Góc dưới - phải
         drawLine(cornerColor, p3, Offset(p3.x - bracketLen, p3.y), strokeWidth = bracketWidth, cap = cap)
         drawLine(cornerColor, p3, Offset(p3.x, p3.y - bracketLen), strokeWidth = bracketWidth, cap = cap)
 
-        // Góc dưới - trái
         drawLine(cornerColor, p4, Offset(p4.x + bracketLen, p4.y), strokeWidth = bracketWidth, cap = cap)
         drawLine(cornerColor, p4, Offset(p4.x, p4.y - bracketLen), strokeWidth = bracketWidth, cap = cap)
     }
