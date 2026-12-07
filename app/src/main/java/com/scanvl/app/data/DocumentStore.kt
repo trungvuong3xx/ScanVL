@@ -73,9 +73,7 @@ class DocumentStore(context: Context) {
         set(value) = prefs.edit().putBoolean(KEY_SHOW_LEVEL, value).apply()
 
     var defaultFilter: DocumentFilter
-        get() = prefs.getString(KEY_DEFAULT_FILTER, null)?.let { name ->
-            DocumentFilter.entries.firstOrNull { it.name == name }
-        } ?: DocumentFilter.MAGIC_DOC
+        get() = DocumentFilter.fromStoredName(prefs.getString(KEY_DEFAULT_FILTER, null))
         set(value) = prefs.edit().putString(KEY_DEFAULT_FILTER, value.name).apply()
 
     var exportQuality: ExportQuality

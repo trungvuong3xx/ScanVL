@@ -2,6 +2,8 @@ package com.scanvl.app.camera
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -20,6 +22,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.pager.HorizontalPager
@@ -29,6 +32,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
@@ -47,13 +51,19 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
@@ -69,7 +79,11 @@ import com.scanvl.app.data.DocumentFilter
 import kotlinx.coroutines.launch
 
 /**
- * Màn hình xem lại, sửa (xoay 90°, cắt viền, đổi bộ lọc không phá hủy) hoặc xóa ảnh vừa chụp.
+ * Màn hình xem lại chuyên nghiệp sau khi chụp:
+ * - Pinch-to-Zoom (1x–4x) + Double-Tap Zoom kiểm tra từng mép giấy & độ nét chữ.
+ * - Nút [Chỉnh 4 góc] mở ManualCropDialog có kính lúp 2.5x trên ảnh gốc rawFile.
+ * - Đủ 4 chế độ đầu ra không phá hủy: Gốc / Tài liệu / Thang xám / Đen trắng.
+ * - Nút [Ảnh gốc] khôi phục về nguyên bản 1 chạm, Xoay 90°, Xóa, Gửi PDF / Xong.
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -78,7 +92,8 @@ fun SessionReviewDialog(
     initialIndex: Int = 0,
     onDismiss: () -> Unit,
     onRotate: (Int) -> Unit,
-    onCrop: (Int) -> Unit,
+    onUpdateManualCorners: (Int, DocumentCornersNorm) -> Unit,
+    onRestoreOriginal: (Int) -> Unit,
     onApplyFilter: (Int, DocumentFilter) -> Unit,
     onDelete: (Int) -> Unit,
     onFinish: () -> Unit,
@@ -98,6 +113,10 @@ fun SessionReviewDialog(
 
     val currentIndex = pagerState.currentPage.coerceIn(0, photos.size - 1)
     val currentPhoto = photos.getOrNull(currentIndex)
+
+    var manualCropIndex by remember { mutableStateOf<Int?>(null) }
+    var zoomScale by remember(currentIndex) { mutableFloatStateOf(1f) }
+    var panOffset by remember(currentIndex) { mutableStateOf(Offset.Zero) }
 
     LaunchedEffect(currentIndex) {
         if (currentIndex in photos.indices) {
@@ -173,19 +192,23 @@ fun SessionReviewDialog(
                     colors = TopAppBarDefaults.topAppBarColors(containerColor = Color(0xFF1E1E1E))
                 )
 
-                // Vùng xem ảnh lớn (bust Coil cache theo id + revision để luôn hiển thị ảnh mới nhất)
+                // Vùng xem ảnh lớn có Pinch-to-Zoom (1x–4x) & Double-Tap để kiểm tra mép giấy
                 BoxWithConstraints(
                     modifier = Modifier
                         .weight(1f)
                         .fillMaxWidth()
-                        .padding(12.dp)
+                        .padding(horizontal = 12.dp, vertical = 8.dp)
                         .clip(RoundedCornerShape(16.dp))
                         .background(Color.Black)
                 ) {
                     val fitRotated = minOf(maxWidth, maxHeight) / maxOf(maxWidth, maxHeight)
+                    val boxW = constraints.maxWidth.toFloat()
+                    val boxH = constraints.maxHeight.toFloat()
+
                     HorizontalPager(
                         state = pagerState,
                         key = { idx -> photos.getOrNull(idx)?.id ?: idx },
+                        userScrollEnabled = zoomScale <= 1.02f,
                         modifier = Modifier.fillMaxSize()
                     ) { pageIdx ->
                         val item = photos.getOrNull(pageIdx) ?: return@HorizontalPager
@@ -198,7 +221,44 @@ fun SessionReviewDialog(
                                 .crossfade(false)
                                 .build()
                         }
-                        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                        val isCurrent = pageIdx == currentIndex
+
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .pointerInput(pageIdx) {
+                                    detectTapGestures(
+                                        onDoubleTap = {
+                                            if (!isCurrent) return@detectTapGestures
+                                            if (zoomScale > 1.2f) {
+                                                zoomScale = 1f
+                                                panOffset = Offset.Zero
+                                            } else {
+                                                zoomScale = 2.5f
+                                                panOffset = Offset.Zero
+                                            }
+                                        }
+                                    )
+                                }
+                                .pointerInput(pageIdx) {
+                                    detectTransformGestures { _, pan, zoom, _ ->
+                                        if (!isCurrent) return@detectTransformGestures
+                                        val nextScale = (zoomScale * zoom).coerceIn(1f, 4f)
+                                        zoomScale = nextScale
+                                        if (nextScale <= 1.02f) {
+                                            panOffset = Offset.Zero
+                                        } else {
+                                            val maxX = boxW * (nextScale - 1f) * 0.5f
+                                            val maxY = boxH * (nextScale - 1f) * 0.5f
+                                            panOffset = Offset(
+                                                (panOffset.x + pan.x).coerceIn(-maxX, maxX),
+                                                (panOffset.y + pan.y).coerceIn(-maxY, maxY)
+                                            )
+                                        }
+                                    }
+                                },
+                            contentAlignment = Alignment.Center
+                        ) {
                             AsyncImage(
                                 model = imageReq,
                                 contentDescription = "Ảnh ${pageIdx + 1}",
@@ -207,15 +267,21 @@ fun SessionReviewDialog(
                                     .fillMaxSize()
                                     .graphicsLayer {
                                         rotationZ = item.rotation.toFloat()
-                                        val s = if (item.rotation % 180 != 0) fitRotated else 1f
-                                        scaleX = s
-                                        scaleY = s
+                                        val baseScale = if (item.rotation % 180 != 0) fitRotated else 1f
+                                        val activeZoom = if (isCurrent) zoomScale else 1f
+                                        scaleX = baseScale * activeZoom
+                                        scaleY = baseScale * activeZoom
+                                        if (isCurrent) {
+                                            translationX = panOffset.x
+                                            translationY = panOffset.y
+                                        }
                                     }
                             )
+
                             if (item.isProcessing) {
                                 Surface(
                                     shape = RoundedCornerShape(12.dp),
-                                    color = Color.Black.copy(alpha = 0.7f)
+                                    color = Color.Black.copy(alpha = 0.72f)
                                 ) {
                                     Row(
                                         modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
@@ -227,24 +293,43 @@ fun SessionReviewDialog(
                                             modifier = Modifier.size(18.dp)
                                         )
                                         Spacer(Modifier.width(8.dp))
-                                        Text("Đang xử lý…", color = Color.White, style = MaterialTheme.typography.labelMedium)
+                                        Text("Đang làm phẳng & lọc ảnh…", color = Color.White, style = MaterialTheme.typography.labelMedium)
                                     }
                                 }
                             }
                         }
                     }
+
+                    // Gợi ý chỉnh 4 góc thủ công khi thuật toán nhận diện chưa chắc chắn (không tự cắt sai!)
+                    if (currentPhoto != null && !currentPhoto.isProcessing && !currentPhoto.isCropped && !currentPhoto.manualAdjusted && currentPhoto.confidence < 0.54f) {
+                        Surface(
+                            shape = RoundedCornerShape(16.dp),
+                            color = Color(0xCC222222),
+                            modifier = Modifier
+                                .align(Alignment.BottomCenter)
+                                .padding(bottom = 10.dp)
+                                .clip(RoundedCornerShape(16.dp))
+                                .clickable { manualCropIndex = currentIndex }
+                        ) {
+                            Text(
+                                text = "Chưa chắc mép giấy · Chạm để chỉnh 4 góc tay",
+                                color = Color(0xFFFFD54F),
+                                style = MaterialTheme.typography.labelSmall,
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                            )
+                        }
+                    }
                 }
 
-                // Hàng chọn Bộ Lọc Màu (không phá hủy ảnh gốc)
+                // Hàng chọn 4 chế độ đầu ra chuyên nghiệp (Gốc / Tài liệu / Thang xám / Đen trắng)
                 if (currentPhoto != null) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 16.dp, vertical = 2.dp),
-                        horizontalArrangement = Arrangement.Center,
+                    LazyRow(
+                        modifier = Modifier.fillMaxWidth(),
+                        contentPadding = PaddingValues(horizontal = 14.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        DocumentFilter.entries.forEach { filter ->
+                        items(DocumentFilter.entries) { filter ->
                             val isSelected = currentPhoto.filter == filter
                             FilterChip(
                                 selected = isSelected,
@@ -255,50 +340,63 @@ fun SessionReviewDialog(
                                     selectedLabelColor = Color.White,
                                     containerColor = Color(0xFF2A2A2A),
                                     labelColor = Color(0xFFCCCCCC)
-                                ),
-                                modifier = Modifier.padding(horizontal = 4.dp)
+                                )
                             )
                         }
                     }
                 }
 
-                // Thanh hành động nhanh: Xoay 90°, Cắt viền & Xóa
+                // Thanh hành động nhanh: Chỉnh 4 góc (Kính lúp) | Xoay | Ảnh gốc | Xóa
                 if (currentPhoto != null) {
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(horizontal = 16.dp, vertical = 4.dp),
+                            .padding(horizontal = 12.dp, vertical = 4.dp),
                         horizontalArrangement = Arrangement.SpaceEvenly,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         FilledTonalButton(
-                            onClick = { onRotate(currentIndex) },
-                            shape = RoundedCornerShape(12.dp)
+                            onClick = { manualCropIndex = currentIndex },
+                            enabled = !currentPhoto.isProcessing,
+                            shape = RoundedCornerShape(12.dp),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp)
                         ) {
-                            Icon(painter = painterResource(R.drawable.ic_rotate_right), contentDescription = null, modifier = Modifier.size(18.dp))
+                            Icon(painter = painterResource(R.drawable.ic_crop), contentDescription = null, modifier = Modifier.size(17.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("4 góc")
+                        }
+
+                        FilledTonalButton(
+                            onClick = { onRotate(currentIndex) },
+                            shape = RoundedCornerShape(12.dp),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp)
+                        ) {
+                            Icon(painter = painterResource(R.drawable.ic_rotate_right), contentDescription = null, modifier = Modifier.size(17.dp))
                             Spacer(Modifier.width(4.dp))
                             Text("Xoay")
                         }
 
                         FilledTonalButton(
-                            onClick = { onCrop(currentIndex) },
-                            enabled = !currentPhoto.isProcessing,
-                            shape = RoundedCornerShape(12.dp)
+                            onClick = { onRestoreOriginal(currentIndex) },
+                            enabled = !currentPhoto.isProcessing && (currentPhoto.isCropped || currentPhoto.filter != DocumentFilter.ORIGINAL),
+                            shape = RoundedCornerShape(12.dp),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp)
                         ) {
-                            Icon(painter = painterResource(R.drawable.ic_crop), contentDescription = null, modifier = Modifier.size(18.dp))
+                            Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(17.dp))
                             Spacer(Modifier.width(4.dp))
-                            Text("Cắt viền")
+                            Text("Gốc")
                         }
 
                         FilledTonalButton(
                             onClick = { onDelete(currentIndex) },
                             shape = RoundedCornerShape(12.dp),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
                             colors = ButtonDefaults.filledTonalButtonColors(
                                 containerColor = Color(0x33FF5252),
                                 contentColor = Color(0xFFFF5252)
                             )
                         ) {
-                            Icon(painter = painterResource(R.drawable.ic_delete), contentDescription = null, modifier = Modifier.size(18.dp))
+                            Icon(painter = painterResource(R.drawable.ic_delete), contentDescription = null, modifier = Modifier.size(17.dp))
                             Spacer(Modifier.width(4.dp))
                             Text("Xóa")
                         }
@@ -312,7 +410,7 @@ fun SessionReviewDialog(
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(86.dp)
+                        .height(84.dp)
                 ) {
                     itemsIndexed(photos, key = { _, item -> item.id }) { idx, item ->
                         val isSelected = idx == currentIndex
@@ -373,5 +471,19 @@ fun SessionReviewDialog(
                 }
             }
         }
+    }
+
+    // Màn hình Chỉnh 4 góc thủ công có Kính lúp 2.5x
+    val cropIdx = manualCropIndex
+    val cropTarget = cropIdx?.let { photos.getOrNull(it) }
+    if (cropIdx != null && cropTarget != null) {
+        ManualCropDialog(
+            photo = cropTarget,
+            onDismiss = { manualCropIndex = null },
+            onApply = { newCorners ->
+                manualCropIndex = null
+                onUpdateManualCorners(cropIdx, newCorners)
+            }
+        )
     }
 }

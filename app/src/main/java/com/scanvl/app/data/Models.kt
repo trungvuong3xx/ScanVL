@@ -1,5 +1,6 @@
 package com.scanvl.app.data
 
+import com.scanvl.app.camera.DocumentCornersNorm
 import java.io.File
 import java.util.UUID
 
@@ -57,7 +58,9 @@ data class CameraSession(
 /**
  * Ảnh được chụp trong phiên quét camera tùy biến.
  * - [rawFile]: ảnh gốc đã chuẩn hóa EXIF & giới hạn ≤ 2560px (không bao giờ bị bộ lọc ghi đè phá hủy).
- * - [file]: file hiển thị & xuất hiện tại (có thể trùng [rawFile] nếu chưa cắt/lọc, hoặc file riêng sau xử lý).
+ * - [file]: file hiển thị & xuất hiện tại sau khi làm phẳng 3D và tăng cường tài liệu.
+ * - [corners]: 4 góc chuẩn hóa trên [rawFile] (null = giữ nguyên toàn khung chưa cắt).
+ * - [confidence]: độ tin cậy nhận diện tự động (0f..1f), dùng để gợi ý chỉnh tay nếu thấp.
  * - [revision]: tăng lên mỗi khi xử lý lại để phá bộ nhớ đệm hình ảnh (Coil cache) ngay lập tức.
  */
 data class CapturedPhoto(
@@ -65,19 +68,37 @@ data class CapturedPhoto(
     val rawFile: File,
     val file: File = rawFile,
     val rotation: Int = 0,
-    val filter: DocumentFilter = DocumentFilter.ORIGINAL,
+    val filter: DocumentFilter = DocumentFilter.DOCUMENT,
+    val corners: DocumentCornersNorm? = null,
     val isCropped: Boolean = false,
+    val confidence: Float = 0f,
+    val manualAdjusted: Boolean = false,
     val revision: Int = 0,
     val isProcessing: Boolean = false
 )
 
 /**
- * Bộ lọc tăng cường chất lượng tài liệu.
+ * 4 chế độ xử lý ảnh đầu ra chuẩn chuyên nghiệp:
+ * - ORIGINAL:  giữ màu sắc ảnh gốc sau khi nắn phẳng phối cảnh.
+ * - DOCUMENT:  khử bóng đổ, cân bằng trắng, làm rõ chữ, giữ màu tự nhiên con dấu/chữ ký.
+ * - GRAYSCALE: thang xám chuẩn Rec.709 rõ mượt, đã khử bóng nền.
+ * - BW:        đen trắng văn bản tương phản cao (Soft Adaptive Threshold), không đen mảng khi có bóng.
  */
 enum class DocumentFilter(val label: String) {
     ORIGINAL("Gốc"),
-    MAGIC_DOC("Tài liệu"),
-    BW("Đen trắng")
+    DOCUMENT("Tài liệu"),
+    GRAYSCALE("Thang xám"),
+    BW("Đen trắng");
+
+    companion object {
+        fun fromStoredName(name: String?): DocumentFilter = when (name) {
+            "MAGIC_DOC", "DOCUMENT" -> DOCUMENT
+            "ORIGINAL" -> ORIGINAL
+            "GRAYSCALE" -> GRAYSCALE
+            "BW" -> BW
+            else -> DOCUMENT
+        }
+    }
 }
 
 /**

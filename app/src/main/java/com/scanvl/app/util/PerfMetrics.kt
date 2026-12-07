@@ -57,8 +57,18 @@ object PerfMetrics {
         Log.i(TAG, "capture_saved_ms=$ms")
     }
 
-    fun logProcessPhoto(ms: Long, cropped: Boolean, filterName: String) {
-        Log.i(TAG, "process_photo_ms=$ms cropped=$cropped filter=$filterName")
+    fun logProcessPhoto(ms: Long, cropped: Boolean, filterName: String, confidence: Float = -1f, aspect3d: Float = -1f) {
+        if (confidence >= 0f) {
+            Log.i(
+                TAG,
+                String.format(
+                    "process_photo_ms=%d cropped=%s filter=%s conf=%.2f aspect=%.2f",
+                    ms, cropped, filterName, confidence, aspect3d
+                )
+            )
+        } else {
+            Log.i(TAG, "process_photo_ms=$ms cropped=$cropped filter=$filterName")
+        }
     }
 
     fun logPdfExport(pages: Int, ms: Long, sizeBytes: Long, qualityName: String) {

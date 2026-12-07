@@ -127,6 +127,8 @@ import java.util.Locale
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.math.hypot
+import kotlin.math.max
 import kotlin.math.roundToInt
 
 enum class CameraFlashMode {
@@ -270,10 +272,14 @@ fun CameraScannerScreen(
             .build()
     }
     val analysisExecutor = remember { Executors.newSingleThreadExecutor() }
-    val detectionWorkspace = remember { DetectionWorkspace() }
+    val detectionWorkspace = remember { DetectionWorkspace(maxDim = 180) }
+    val recentDetections = remember { ArrayDeque<DocumentCornersNorm>(4) }
     var liveCornersNorm by remember { mutableStateOf<DocumentCornersNorm?>(null) }
     var missedDetectionFrames by remember { mutableIntStateOf(0) }
     var lastAnalysisTime by remember { mutableLongStateOf(0L) }
+    var quadStableSinceMs by remember { mutableLongStateOf(0L) }
+    var lastSmartSnapMs by remember { mutableLongStateOf(0L) }
+    var smartSnapArmed by remember { mutableStateOf(true) }
 
     // Trạng thái đọc an toàn từ thread nền (không đọc Compose state trực tiếp từ analysisExecutor)
     val analysisActiveRef = remember { AtomicBoolean(true) }
@@ -329,16 +335,23 @@ fun CameraScannerScreen(
                 imageAnalysis.setAnalyzer(analysisExecutor) { imageProxy ->
                     try {
                         val now = SystemClock.elapsedRealtime()
-                        if (analysisActiveRef.get() && now - lastAnalysisTime >= 95L) {
+                        if (analysisActiveRef.get() && now - lastAnalysisTime >= 90L) {
                             lastAnalysisTime = now
                             val t0 = System.nanoTime()
-                            val yPlane = imageProxy.planes[0]
-                            val detected = DocumentCropper.detectCornersFromYPlane(
+                            val planes = imageProxy.planes
+                            val yPlane = planes[0]
+                            val uPlane = if (planes.size >= 3) planes[1] else null
+                            val vPlane = if (planes.size >= 3) planes[2] else null
+                            val detected = DocumentBoundaryDetector.detectFromYuv(
                                 yBuffer = yPlane.buffer,
+                                uBuffer = uPlane?.buffer,
+                                vBuffer = vPlane?.buffer,
                                 width = imageProxy.width,
                                 height = imageProxy.height,
-                                rowStride = yPlane.rowStride,
-                                pixelStride = yPlane.pixelStride,
+                                yRowStride = yPlane.rowStride,
+                                yPixelStride = yPlane.pixelStride,
+                                uvRowStride = uPlane?.rowStride ?: 0,
+                                uvPixelStride = uPlane?.pixelStride ?: 0,
                                 rotationDegrees = imageProxy.imageInfo.rotationDegrees,
                                 workspace = detectionWorkspace
                             )
@@ -347,36 +360,45 @@ fun CameraScannerScreen(
                             scope.launch(Dispatchers.Main) {
                                 if (detected.isDetected) {
                                     missedDetectionFrames = 0
+                                    // Bước 1: Median-of-3 triệt tiêu 100% khung nhiễu nhảy đột ngột
+                                    if (recentDetections.size >= 3) recentDetections.removeFirst()
+                                    recentDetections.addLast(detected)
+                                    val med = medianCorners(recentDetections, detected)
+
                                     val prev = liveCornersNorm
-                                    liveCornersNorm = if (prev == null || !prev.isDetected) {
-                                        detected
+                                    val smoothed = if (prev == null || !prev.isDetected) {
+                                        quadStableSinceMs = SystemClock.elapsedRealtime()
+                                        med
                                     } else {
-                                        val a = 0.42f
+                                        val maxDelta = maxCornerDelta(prev, med)
+                                        // Bước 2: Adaptive EMA — bám cứng khi đứng yên (a=0.22), bám nhanh khi lia máy (a=0.58)
+                                        val a = if (maxDelta < 0.025f) 0.22f else 0.58f
+                                        if (maxDelta < 0.015f && med.guidance == ScanGuidance.READY && med.confidence >= 0.62f) {
+                                            if (quadStableSinceMs == 0L) quadStableSinceMs = SystemClock.elapsedRealtime()
+                                        } else {
+                                            quadStableSinceMs = 0L
+                                            if (maxDelta > 0.045f) smartSnapArmed = true
+                                        }
                                         DocumentCornersNorm(
-                                            topLeft = NormPoint(
-                                                prev.topLeft.x * (1f - a) + detected.topLeft.x * a,
-                                                prev.topLeft.y * (1f - a) + detected.topLeft.y * a
-                                            ),
-                                            topRight = NormPoint(
-                                                prev.topRight.x * (1f - a) + detected.topRight.x * a,
-                                                prev.topRight.y * (1f - a) + detected.topRight.y * a
-                                            ),
-                                            bottomRight = NormPoint(
-                                                prev.bottomRight.x * (1f - a) + detected.bottomRight.x * a,
-                                                prev.bottomRight.y * (1f - a) + detected.bottomRight.y * a
-                                            ),
-                                            bottomLeft = NormPoint(
-                                                prev.bottomLeft.x * (1f - a) + detected.bottomLeft.x * a,
-                                                prev.bottomLeft.y * (1f - a) + detected.bottomLeft.y * a
-                                            ),
-                                            frameWidth = detected.frameWidth,
-                                            frameHeight = detected.frameHeight,
-                                            isDetected = true
+                                            topLeft = NormPoint(prev.topLeft.x * (1f - a) + med.topLeft.x * a, prev.topLeft.y * (1f - a) + med.topLeft.y * a),
+                                            topRight = NormPoint(prev.topRight.x * (1f - a) + med.topRight.x * a, prev.topRight.y * (1f - a) + med.topRight.y * a),
+                                            bottomRight = NormPoint(prev.bottomRight.x * (1f - a) + med.bottomRight.x * a, prev.bottomRight.y * (1f - a) + med.bottomRight.y * a),
+                                            bottomLeft = NormPoint(prev.bottomLeft.x * (1f - a) + med.bottomLeft.x * a, prev.bottomLeft.y * (1f - a) + med.bottomLeft.y * a),
+                                            frameWidth = med.frameWidth,
+                                            frameHeight = med.frameHeight,
+                                            isDetected = true,
+                                            confidence = med.confidence,
+                                            blurScore = med.blurScore,
+                                            guidance = med.guidance
                                         )
                                     }
+                                    liveCornersNorm = smoothed
                                 } else {
                                     missedDetectionFrames++
+                                    quadStableSinceMs = 0L
                                     if (missedDetectionFrames > 4) {
+                                        recentDetections.clear()
+                                        smartSnapArmed = true
                                         liveCornersNorm = detected
                                     }
                                 }
@@ -396,6 +418,7 @@ fun CameraScannerScreen(
                 )
             } else {
                 imageAnalysis.clearAnalyzer()
+                recentDetections.clear()
                 liveCornersNorm = null
                 provider.bindToLifecycle(
                     lifecycleOwner,
@@ -458,6 +481,9 @@ fun CameraScannerScreen(
             shutterFlashAlpha.animateTo(0f, tween(130))
         }
 
+        // Chụp lại 4 góc vừa khóa (nếu tin cậy cao) để đồng bộ liền mạch giữa Live Preview và hậu kỳ
+        val lockedSnapshot = liveCornersNorm?.takeIf { it.isDetected && it.confidence >= 0.56f }
+
         takePhoto(
             context = context,
             sessionDir = vm.store.sessionCacheDir(),
@@ -467,7 +493,8 @@ fun CameraScannerScreen(
                 isShooting = false
                 vm.enqueueCapturedPhoto(
                     rawFile = file,
-                    openQuickSend = (scanTab == CameraScanTab.SINGLE)
+                    openQuickSend = (scanTab == CameraScanTab.SINGLE),
+                    lockedLiveCorners = lockedSnapshot
                 )
             },
             onError = {
@@ -475,6 +502,23 @@ fun CameraScannerScreen(
                 showStatusPill("Lỗi chụp ảnh, vui lòng thử lại")
             }
         )
+    }
+
+    // Smart Auto-Capture: tự chụp khi bật tính năng + khóa đủ 4 góc tin cậy cao + ổn định ≥ 450ms + sắc nét
+    LaunchedEffect(liveCornersNorm, vm.isAutoSnapLevelEnabled, vm.isAutoCropEnabled, isShooting, isReviewing, quickSendPhoto) {
+        if (!vm.isAutoSnapLevelEnabled || !vm.isAutoCropEnabled) return@LaunchedEffect
+        if (isShooting || isReviewing || quickSendPhoto != null || !smartSnapArmed) return@LaunchedEffect
+        val cur = liveCornersNorm ?: return@LaunchedEffect
+        val stableSince = quadStableSinceMs
+        if (cur.isDetected && cur.confidence >= 0.62f && cur.guidance == ScanGuidance.READY && stableSince > 0L) {
+            val now = SystemClock.elapsedRealtime()
+            if (now - stableSince >= 450L && now - lastSmartSnapMs >= 2200L) {
+                lastSmartSnapMs = now
+                smartSnapArmed = false
+                quadStableSinceMs = 0L
+                performShutter()
+            }
+        }
     }
 
     Box(
@@ -546,10 +590,10 @@ fun CameraScannerScreen(
             )
         }
 
-        // 3. Cân bằng điện thoại & Auto-Snap (CÔ LẬP hoàn toàn — không gây recompose màn hình Camera)
+        // 3. Cân bằng điện thoại & Auto-Snap fallback (khi tắt nhận diện khung) — CÔ LẬP hoàn toàn
         LevelAndAutoSnapLayer(
             showIndicator = vm.showLevelIndicator,
-            autoSnapEnabled = vm.isAutoSnapLevelEnabled,
+            autoSnapEnabled = vm.isAutoSnapLevelEnabled && !vm.isAutoCropEnabled,
             cameraActive = !isShooting && !isReviewing && quickSendPhoto == null,
             onAutoSnap = { performShutter() },
             modifier = Modifier
@@ -607,9 +651,16 @@ fun CameraScannerScreen(
             }
         )
 
-        // 4.5. Status Pill gọn nhẹ thay thế Toast spam hệ thống
+        // 4.5. Status Pill / Camera Guidance Pill gọn nhẹ (không che kính ngắm)
+        val guidanceMsg = if (vm.isAutoCropEnabled && !isShooting && !isReviewing && quickSendPhoto == null) {
+            val g = liveCornersNorm?.guidance
+            if (g != null && g != ScanGuidance.NONE && g != ScanGuidance.SEARCHING) g.message else null
+        } else null
+        val bannerText = statusPillText ?: guidanceMsg
+        val isReadyBanner = statusPillText == null && liveCornersNorm?.guidance == ScanGuidance.READY
+
         AnimatedVisibility(
-            visible = statusPillText != null,
+            visible = bannerText != null,
             enter = fadeIn(tween(120)),
             exit = fadeOut(tween(160)),
             modifier = Modifier
@@ -619,10 +670,10 @@ fun CameraScannerScreen(
         ) {
             Surface(
                 shape = RoundedCornerShape(20.dp),
-                color = Color.Black.copy(alpha = 0.72f)
+                color = if (isReadyBanner) Color(0xCC00897B) else Color.Black.copy(alpha = 0.72f)
             ) {
                 Text(
-                    text = statusPillText.orEmpty(),
+                    text = bannerText.orEmpty(),
                     color = Color.White,
                     fontSize = 12.sp,
                     fontWeight = FontWeight.Medium,
@@ -680,20 +731,20 @@ fun CameraScannerScreen(
         }
     }
 
-    // 7. Dialog Xem ảnh vừa chụp, Sửa (Xoay, Cắt viền, Đổi bộ lọc không phá hủy) hoặc Xóa
+    // 7. Dialog Xem ảnh vừa chụp, Chỉnh 4 góc (Kính lúp 2.5x), Pinch-to-Zoom, 4 Bộ lọc & Khôi phục gốc
     if (isReviewing && capturedPhotos.isNotEmpty()) {
         SessionReviewDialog(
             photos = capturedPhotos,
             initialIndex = reviewStartIndex,
             onDismiss = { isReviewing = false },
             onRotate = { idx -> vm.rotateSessionPhoto(idx) },
-            onCrop = { idx ->
-                vm.recropSessionPhoto(idx) { cropped ->
-                    showStatusPill(
-                        if (cropped) "Đã cắt và nắn phẳng trang ${idx + 1}"
-                        else "Không thấy mép giấy rõ — giữ nguyên toàn khung"
-                    )
-                }
+            onUpdateManualCorners = { idx, newCorners ->
+                vm.updateSessionManualCorners(idx, newCorners)
+                showStatusPill("Đã căn chỉnh và làm phẳng trang ${idx + 1}")
+            },
+            onRestoreOriginal = { idx ->
+                vm.restoreSessionOriginal(idx)
+                showStatusPill("Đã khôi phục ảnh gốc trang ${idx + 1}")
             },
             onApplyFilter = { idx, filter -> vm.applySessionFilter(idx, filter) },
             onDelete = { idx ->
@@ -710,6 +761,30 @@ fun CameraScannerScreen(
             }
         )
     }
+}
+
+private fun medianOf3(a: Float, b: Float, c: Float): Float =
+    max(minOf(a, b), minOf(max(a, b), c))
+
+private fun medianCorners(history: ArrayDeque<DocumentCornersNorm>, latest: DocumentCornersNorm): DocumentCornersNorm {
+    if (history.size < 3) return latest
+    val c0 = history[0]
+    val c1 = history[1]
+    val c2 = history[2]
+    return latest.copy(
+        topLeft = NormPoint(medianOf3(c0.topLeft.x, c1.topLeft.x, c2.topLeft.x), medianOf3(c0.topLeft.y, c1.topLeft.y, c2.topLeft.y)),
+        topRight = NormPoint(medianOf3(c0.topRight.x, c1.topRight.x, c2.topRight.x), medianOf3(c0.topRight.y, c1.topRight.y, c2.topRight.y)),
+        bottomRight = NormPoint(medianOf3(c0.bottomRight.x, c1.bottomRight.x, c2.bottomRight.x), medianOf3(c0.bottomRight.y, c1.bottomRight.y, c2.bottomRight.y)),
+        bottomLeft = NormPoint(medianOf3(c0.bottomLeft.x, c1.bottomLeft.x, c2.bottomLeft.x), medianOf3(c0.bottomLeft.y, c1.bottomLeft.y, c2.bottomLeft.y))
+    )
+}
+
+private fun maxCornerDelta(a: DocumentCornersNorm, b: DocumentCornersNorm): Float {
+    val d1 = hypot(a.topLeft.x - b.topLeft.x, a.topLeft.y - b.topLeft.y)
+    val d2 = hypot(a.topRight.x - b.topRight.x, a.topRight.y - b.topRight.y)
+    val d3 = hypot(a.bottomRight.x - b.bottomRight.x, a.bottomRight.y - b.bottomRight.y)
+    val d4 = hypot(a.bottomLeft.x - b.bottomLeft.x, a.bottomLeft.y - b.bottomLeft.y)
+    return max(max(d1, d2), max(d3, d4))
 }
 
 private fun applyFlashMode(mode: CameraFlashMode, camera: Camera?, imageCapture: ImageCapture) {
@@ -1032,7 +1107,7 @@ private fun TopCameraBar(
                         onClick = { onToggleLevel(); onToggleMoreMenu() }
                     )
                     DropdownMenuItem(
-                        text = { Text(if (isAutoSnapLevelEnabled) "Tự chụp khi cân bằng: Bật" else "Tự chụp khi cân bằng: Tắt") },
+                        text = { Text(if (isAutoSnapLevelEnabled) "Tự chụp khi ổn định: Bật" else "Tự chụp khi ổn định: Tắt") },
                         onClick = { onToggleAutoSnapLevel(); onToggleMoreMenu() }
                     )
                 }

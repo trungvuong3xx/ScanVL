@@ -7,6 +7,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.scanvl.app.camera.DocumentCornersNorm
 import com.scanvl.app.camera.DocumentCropper
 import com.scanvl.app.data.CameraScanTab
 import com.scanvl.app.data.CameraSession
@@ -155,9 +156,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     fun cycleDefaultFilter(): DocumentFilter {
         val next = when (defaultFilter) {
-            DocumentFilter.MAGIC_DOC -> DocumentFilter.BW
+            DocumentFilter.DOCUMENT -> DocumentFilter.GRAYSCALE
+            DocumentFilter.GRAYSCALE -> DocumentFilter.BW
             DocumentFilter.BW -> DocumentFilter.ORIGINAL
-            DocumentFilter.ORIGINAL -> DocumentFilter.MAGIC_DOC
+            DocumentFilter.ORIGINAL -> DocumentFilter.DOCUMENT
         }
         defaultFilter = next
         store.defaultFilter = next
@@ -197,9 +199,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     /**
      * Gọi ngay khi CameraX ghi xong file ảnh thô.
-     * Thêm vào danh sách tức thì (UI phản hồi < 10ms) rồi đẩy việc cắt + lọc vào hàng đợi tuần tự.
+     * Thêm vào danh sách tức thì (UI phản hồi < 10ms) rồi đẩy việc làm phẳng 3D + lọc màu vào hàng đợi tuần tự.
      */
-    fun enqueueCapturedPhoto(rawFile: File, openQuickSend: Boolean) {
+    fun enqueueCapturedPhoto(
+        rawFile: File,
+        openQuickSend: Boolean,
+        lockedLiveCorners: DocumentCornersNorm? = null
+    ) {
         val autoCrop = isAutoCropEnabled
         val filter = defaultFilter
         val needsProcessing = autoCrop || filter != DocumentFilter.ORIGINAL
@@ -207,7 +213,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             rawFile = rawFile,
             file = rawFile,
             filter = filter,
+            corners = lockedLiveCorners?.takeIf { it.isDetected },
             isCropped = false,
+            confidence = lockedLiveCorners?.confidence ?: 0f,
+            manualAdjusted = false,
             revision = 0,
             isProcessing = needsProcessing
         )
@@ -217,7 +226,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
 
         if (needsProcessing) {
-            schedulePhotoRender(photo.id, autoCrop = autoCrop, filter = filter)
+            schedulePhotoRender(
+                photoId = photo.id,
+                autoCrop = autoCrop,
+                filter = filter,
+                manualCorners = null,
+                lockedLiveCorners = lockedLiveCorners
+            )
         }
     }
 
@@ -226,18 +241,56 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         sessionPhotos[index] = cur.copy(rotation = (cur.rotation + 90) % 360)
     }
 
-    fun recropSessionPhoto(index: Int, onDone: (Boolean) -> Unit = {}) {
+    /**
+     * Áp dụng 4 góc người dùng đã chỉnh thủ công (từ ManualCropDialog với kính lúp 2.5x).
+     */
+    fun updateSessionManualCorners(index: Int, corners: DocumentCornersNorm) {
         val cur = sessionPhotos.getOrNull(index) ?: return
-        sessionPhotos[index] = cur.copy(isProcessing = true)
-        schedulePhotoRender(cur.id, autoCrop = true, filter = cur.filter, onDone = onDone)
+        val isFull = corners.isFullFrame()
+        sessionPhotos[index] = cur.copy(
+            corners = if (isFull) null else corners,
+            manualAdjusted = true,
+            isProcessing = true
+        )
+        schedulePhotoRender(
+            photoId = cur.id,
+            autoCrop = false,
+            filter = cur.filter,
+            manualCorners = corners,
+            lockedLiveCorners = null
+        )
+    }
+
+    /**
+     * Khôi phục trang về ảnh gốc hoàn toàn (bỏ cắt + bỏ bộ lọc) trong 1 chạm.
+     */
+    fun restoreSessionOriginal(index: Int) {
+        val cur = sessionPhotos.getOrNull(index) ?: return
+        activePhotoJobs.remove(cur.id)?.cancel()
+        sessionPhotos[index] = cur.copy(
+            file = cur.rawFile,
+            filter = DocumentFilter.ORIGINAL,
+            corners = null,
+            isCropped = false,
+            manualAdjusted = true,
+            revision = cur.revision + 1,
+            isProcessing = false
+        )
     }
 
     fun applySessionFilter(index: Int, filter: DocumentFilter) {
         val cur = sessionPhotos.getOrNull(index) ?: return
         if (cur.filter == filter && !cur.isProcessing) return
         sessionPhotos[index] = cur.copy(filter = filter, isProcessing = true)
-        // Luôn render không phá hủy từ rawFile -> quay lại "Gốc" giữ nguyên màu ảnh gốc 100%!
-        schedulePhotoRender(cur.id, autoCrop = cur.isCropped, filter = filter)
+        // Luôn render không phá hủy từ rawFile và GIỮ NGUYÊN 4 góc đã chốt (không phải detect lại!)
+        val keepCorners = if (cur.isCropped && cur.corners != null) cur.corners else DocumentCornersNorm.fullFrame()
+        schedulePhotoRender(
+            photoId = cur.id,
+            autoCrop = false,
+            filter = filter,
+            manualCorners = keepCorners,
+            lockedLiveCorners = null
+        )
     }
 
     fun deleteSessionPhoto(index: Int) {
@@ -264,6 +317,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         photoId: String,
         autoCrop: Boolean,
         filter: DocumentFilter,
+        manualCorners: DocumentCornersNorm?,
+        lockedLiveCorners: DocumentCornersNorm?,
         onDone: ((Boolean) -> Unit)? = null
     ) {
         activePhotoJobs.remove(photoId)?.cancel()
@@ -277,7 +332,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 rawFile = snapshot.rawFile,
                 outFile = outFile,
                 autoCrop = autoCrop,
-                filter = filter
+                filter = filter,
+                manualCorners = manualCorners,
+                lockedLiveCorners = lockedLiveCorners
             )
 
             withContext(Dispatchers.Main) {
@@ -287,7 +344,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     sessionPhotos[idx] = if (result != null) {
                         latest.copy(
                             file = result.outputFile,
+                            corners = result.resolvedCorners,
                             isCropped = result.wasCropped,
+                            confidence = result.confidence,
                             revision = latest.revision + 1,
                             isProcessing = false
                         )

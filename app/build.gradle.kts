@@ -4,8 +4,8 @@ plugins {
     id("org.jetbrains.kotlin.plugin.compose")
 }
 
-// Số build tăng dần trên GitHub Actions -> mỗi APK mới cài đè (update) lên bản cũ được
-val ciBuildNumber: Int = System.getenv("GITHUB_RUN_NUMBER")?.toIntOrNull() ?: 1
+// Số build tăng dần trên GitHub Actions (fallback local = 11) -> cả APK local lẫn GitHub đều cài đè được lên v1.0.10
+val ciBuildNumber: Int = System.getenv("GITHUB_RUN_NUMBER")?.toIntOrNull() ?: 11
 
 // Khóa ký cố định trong dự án để đồng bộ 100% giữa máy tính và GitHub Actions
 val releaseKeystoreFile = rootProject.file("keystore/scanvl-release.jks")
@@ -72,6 +72,14 @@ android {
     packaging {
         resources {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"
+        }
+    }
+
+    testOptions {
+        unitTests.all {
+            System.getProperty("scanvl.visualOut")?.let { v ->
+                it.systemProperty("scanvl.visualOut", v)
+            }
         }
     }
 }

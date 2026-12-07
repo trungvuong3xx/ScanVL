@@ -1,103 +1,627 @@
 package com.scanvl.app.camera
 
+import com.scanvl.app.data.DocumentFilter
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
+import org.junit.BeforeClass
 import org.junit.Test
+import java.io.ByteArrayOutputStream
+import java.io.DataOutputStream
+import java.io.File
+import java.io.FileOutputStream
+import java.io.InputStream
 import java.nio.ByteBuffer
+import java.util.zip.CRC32
+import java.util.zip.DeflaterOutputStream
+import kotlin.math.PI
+import kotlin.math.abs
+import kotlin.math.cos
+import kotlin.math.hypot
+import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.roundToInt
+import kotlin.math.sin
+import kotlin.random.Random
 
 /**
- * Kiểm thử định lượng thuật toán nhận diện mép tài liệu Y-plane 0-allocation:
- * - Độ chính xác tọa độ 4 góc
- * - Loại bỏ vật thể sáng nhiễu ở góc bàn (Largest Connected Component)
- * - Không cắt lẹm / không báo giả trên nền đồng nhất
- * - Ánh xạ xoay cảm biến 90° CW (Landscape 640x480 -> Portrait 480x640)
- * - Tốc độ thực tế < 5ms/frame
+ * Bộ kiểm thử toàn diện 11 tình huống thực tế cho Pipeline Scan Tài Liệu (Cấp 1 + Cấp 2 + Enhancer 4 chế độ):
+ * - Tải trực tiếp ảnh tài liệu A4 thật (page_a4.jpg) + vẽ thêm nội dung kiểm tra sát 4 mép, con dấu đỏ, chữ ký xanh.
+ * - Chiếu qua mô hình camera 3D Pinhole thật (f = 0.85 * maxDim) tạo hình thang phối cảnh chuẩn vật lý.
+ * - Đo định lượng: sai số 4 góc, sai số tỷ lệ 3D Zhang & He, độ tin cậy, khử bóng B&W, tốc độ xử lý.
+ * - Nếu truyền -Dscanvl.visualOut=<dir>: xuất ảnh PNG ghép Before (vẽ khung 4 góc xanh) vs After (đã làm phẳng + lọc)
+ *   bằng bộ ghi PNG thuần JVM để kiểm chứng trực quan bằng mắt từng góc và nội dung sát mép giấy.
  */
 class DocumentCropperTest {
 
+    companion object {
+        private lateinit var realDocArgb: IntArray
+        private var realDocW: Int = 707
+        private var realDocH: Int = 1000
+        private var visualOutDir: File? = null
+
+        @BeforeClass
+        @JvmStatic
+        fun setUpClass() {
+            System.setProperty("java.awt.headless", "true")
+            val stream = DocumentCropperTest::class.java.classLoader!!.getResourceAsStream("page_a4.jpg")
+            val loaded = if (stream != null) tryLoadJpegViaJdk(stream, realDocW, realDocH) else null
+            realDocArgb = loaded ?: generateRichA4Fallback(realDocW, realDocH)
+
+            // Vẽ thêm các dấu mốc sát 4 mép (cách mép 12px), con dấu đỏ tròn & chữ ký xanh để kiểm tra chống cắt lẹm + bảo toàn màu
+            overlayEdgeMarkersAndStamp(realDocArgb, realDocW, realDocH)
+
+            val outProp = System.getProperty("scanvl.visualOut")
+            if (!outProp.isNullOrBlank()) {
+                visualOutDir = File(outProp).apply { mkdirs() }
+            }
+        }
+
+        private fun tryLoadJpegViaJdk(stream: InputStream, targetW: Int, targetH: Int): IntArray? {
+            return try {
+                val imageIoClass = Class.forName("javax.imageio.ImageIO")
+                val readMethod = imageIoClass.getMethod("read", InputStream::class.java)
+                val img = readMethod.invoke(null, stream) ?: return null
+                val imgClass = img.javaClass
+                val srcW = imgClass.getMethod("getWidth").invoke(img) as Int
+                val srcH = imgClass.getMethod("getHeight").invoke(img) as Int
+                val getRgb = imgClass.getMethod(
+                    "getRGB",
+                    Int::class.javaPrimitiveType, Int::class.javaPrimitiveType,
+                    Int::class.javaPrimitiveType, Int::class.javaPrimitiveType,
+                    IntArray::class.java, Int::class.javaPrimitiveType, Int::class.javaPrimitiveType
+                )
+                val full = getRgb.invoke(img, 0, 0, srcW, srcH, null, 0, srcW) as IntArray
+
+                // Thu nhỏ song tuyến về 707x1000
+                val out = IntArray(targetW * targetH)
+                for (y in 0 until targetH) {
+                    val sy = (y * srcH) / targetH
+                    val rowSrc = sy * srcW
+                    val rowDst = y * targetW
+                    for (x in 0 until targetW) {
+                        val sx = (x * srcW) / targetW
+                        out[rowDst + x] = full[rowSrc + sx] or (0xFF shl 24)
+                    }
+                }
+                out
+            } catch (_: Exception) {
+                null
+            }
+        }
+
+        private fun generateRichA4Fallback(w: Int, h: Int): IntArray {
+            val out = IntArray(w * h) { (0xFF shl 24) or (246 shl 16) or (246 shl 8) or 244 }
+            val ink = (0xFF shl 24) or (32 shl 16) or (34 shl 8) or 38
+            // Tiêu đề & các dòng văn bản dày đặc mô phỏng trang hợp đồng
+            drawRect(out, w, h, 80, 60, w - 80, 78, ink)
+            for (line in 0 until 26) {
+                val y = 120 + line * 30
+                val lineEnd = if (line % 5 == 4) w - 180 else w - 70
+                var x = 65
+                while (x < lineEnd) {
+                    val wordW = 28 + ((x * 7 + line * 13) % 45)
+                    drawRect(out, w, h, x, y, min(x + wordW, lineEnd), y + 9, ink)
+                    x += wordW + 12
+                }
+            }
+            return out
+        }
+
+        private fun overlayEdgeMarkersAndStamp(argb: IntArray, w: Int, h: Int) {
+            val darkInk = (0xFF shl 24) or (24 shl 16) or (24 shl 8) or 28
+            // 4 thanh đánh dấu sát 4 mép giấy (chỉ cách mép 10px -> nếu thuật toán cắt lẹm sẽ mất ngay!)
+            drawRect(argb, w, h, 24, 10, w - 24, 18, darkInk)
+            drawRect(argb, w, h, 24, h - 18, w - 24, h - 10, darkInk)
+            drawRect(argb, w, h, 10, 40, 16, 160, darkInk)
+            drawRect(argb, w, h, w - 16, 40, w - 10, 160, darkInk)
+
+            // Con dấu tròn đỏ góc dưới-phải
+            val redStamp = (0xFF shl 24) or (205 shl 16) or (32 shl 8) or 32
+            val scx = w - 135
+            val scy = h - 145
+            val rOuter = 58
+            for (y in scy - rOuter - 2..scy + rOuter + 2) {
+                for (x in scx - rOuter - 2..scx + rOuter + 2) {
+                    val d = hypot((x - scx).toDouble(), (y - scy).toDouble())
+                    if (d in 52.0..58.0 || d in 36.0..39.0) {
+                        if (x in 0 until w && y in 0 until h) argb[y * w + x] = redStamp
+                    }
+                }
+            }
+            drawRect(argb, w, h, scx - 32, scy - 5, scx + 32, scy + 5, redStamp)
+
+            // Chữ ký xanh bên cạnh con dấu
+            val bluePen = (0xFF shl 24) or (22 shl 16) or (72 shl 8) or 200
+            for (t in 0..160) {
+                val x = (w - 250 + t).coerceIn(0, w - 1)
+                val y = (h - 115 + (sin(t * 0.14) * 18.0 - t * 0.18).roundToInt()).coerceIn(0, h - 1)
+                drawRect(argb, w, h, x - 2, y - 2, x + 2, y + 2, bluePen)
+            }
+        }
+
+        private fun drawRect(argb: IntArray, w: Int, h: Int, x0: Int, y0: Int, x1: Int, y1: Int, color: Int) {
+            val sx = max(0, x0); val ex = min(w - 1, x1)
+            val sy = max(0, y0); val ey = min(h - 1, y1)
+            for (y in sy..ey) {
+                val row = y * w
+                for (x in sx..ex) argb[row + x] = color
+            }
+        }
+    }
+
+    private data class ProjectedScene(
+        val argb: IntArray,
+        val w: Int,
+        val h: Int,
+        val gtTl: NormPoint,
+        val gtTr: NormPoint,
+        val gtBr: NormPoint,
+        val gtBl: NormPoint,
+        val trueAspect: Float
+    )
+
+    private fun renderSyntheticScene(
+        sceneW: Int = 900,
+        sceneH: Int = 1200,
+        docW: Int = realDocW,
+        docH: Int = realDocH,
+        docArgb: IntArray = realDocArgb,
+        tiltXDeg: Double = 0.0,
+        tiltYDeg: Double = 0.0,
+        rollDeg: Double = 0.0,
+        scaleFactor: Double = 0.72,
+        offsetX: Double = 0.0,
+        offsetY: Double = 0.0,
+        bgRenderer: (x: Int, y: Int, w: Int, h: Int) -> Int,
+        postEffect: ((pixels: IntArray, w: Int, h: Int) -> Unit)? = null
+    ): ProjectedScene {
+        val f = max(sceneW, sceneH) * 0.85
+        val u0 = sceneW * 0.5
+        val v0 = sceneH * 0.5
+
+        val z0 = f * 1.45
+        val halfH = (sceneH * scaleFactor * 0.5) * (z0 / f)
+        val aspect = docW.toDouble() / docH.toDouble()
+        val halfW = halfH * aspect
+
+        val rx = tiltXDeg * PI / 180.0
+        val ry = tiltYDeg * PI / 180.0
+        val rz = rollDeg * PI / 180.0
+
+        fun projectCorner(x3: Double, y3: Double): NormPoint {
+            val x1 = x3 * cos(rz) - y3 * sin(rz)
+            val y1 = x3 * sin(rz) + y3 * cos(rz)
+            val z1 = 0.0
+
+            val y2 = y1 * cos(rx) - z1 * sin(rx)
+            val z2 = y1 * sin(rx) + z1 * cos(rx)
+            val x2 = x1
+
+            val xf = x2 * cos(ry) + z2 * sin(ry)
+            val zf = -x2 * sin(ry) + z2 * cos(ry) + z0
+            val yf = y2
+
+            val u = u0 + f * (xf / zf) + offsetX * sceneW
+            val v = v0 + f * (yf / zf) + offsetY * sceneH
+            return NormPoint(u.toFloat(), v.toFloat())
+        }
+
+        val tl = projectCorner(-halfW, -halfH)
+        val tr = projectCorner(halfW, -halfH)
+        val br = projectCorner(halfW, halfH)
+        val bl = projectCorner(-halfW, halfH)
+
+        val pixels = IntArray(sceneW * sceneH)
+        for (y in 0 until sceneH) {
+            val row = y * sceneW
+            for (x in 0 until sceneW) {
+                pixels[row + x] = bgRenderer(x, y, sceneW, sceneH)
+            }
+        }
+
+        val invH = PerspectiveRectifier.solveHomography(
+            dstX = doubleArrayOf(tl.x.toDouble(), tr.x.toDouble(), br.x.toDouble(), bl.x.toDouble()),
+            dstY = doubleArrayOf(tl.y.toDouble(), tr.y.toDouble(), br.y.toDouble(), bl.y.toDouble()),
+            srcX = doubleArrayOf(0.0, (docW - 1).toDouble(), (docW - 1).toDouble(), 0.0),
+            srcY = doubleArrayOf(0.0, 0.0, (docH - 1).toDouble(), (docH - 1).toDouble())
+        )!!
+
+        val minX = max(0, min(min(tl.x, tr.x), min(br.x, bl.x)).toInt() - 2)
+        val maxX = min(sceneW - 1, max(max(tl.x, tr.x), max(br.x, bl.x)).toInt() + 2)
+        val minY = max(0, min(min(tl.y, tr.y), min(br.y, bl.y)).toInt() - 2)
+        val maxY = min(sceneH - 1, max(max(tl.y, tr.y), max(br.y, bl.y)).toInt() + 2)
+
+        for (y in minY..maxY) {
+            val row = y * sceneW
+            for (x in minX..maxX) {
+                val denom = invH[6] * x + invH[7] * y + invH[8]
+                val dx = ((invH[0] * x + invH[1] * y + invH[2]) / denom).toFloat()
+                val dy = ((invH[3] * x + invH[4] * y + invH[5]) / denom).toFloat()
+                if (dx >= 0f && dx <= docW - 1 && dy >= 0f && dy <= docH - 1) {
+                    val ix = dx.roundToInt().coerceIn(0, docW - 1)
+                    val iy = dy.roundToInt().coerceIn(0, docH - 1)
+                    pixels[row + x] = docArgb[iy * docW + ix]
+                }
+            }
+        }
+
+        postEffect?.invoke(pixels, sceneW, sceneH)
+
+        return ProjectedScene(
+            argb = pixels,
+            w = sceneW,
+            h = sceneH,
+            gtTl = NormPoint(tl.x / (sceneW - 1), tl.y / (sceneH - 1)),
+            gtTr = NormPoint(tr.x / (sceneW - 1), tr.y / (sceneH - 1)),
+            gtBr = NormPoint(br.x / (sceneW - 1), br.y / (sceneH - 1)),
+            gtBl = NormPoint(bl.x / (sceneW - 1), bl.y / (sceneH - 1)),
+            trueAspect = aspect.toFloat()
+        )
+    }
+
+    private fun runPipelineAndVerify(
+        caseName: String,
+        scene: ProjectedScene,
+        filter: DocumentFilter = DocumentFilter.DOCUMENT,
+        maxCornerErr: Float = 0.035f,
+        maxAspectRelErr: Float = 0.12f
+    ): DocumentCornersNorm {
+        val ws = DetectionWorkspace(maxDim = 180)
+        val coarse = DocumentBoundaryDetector.detectFromArgb(scene.argb, scene.w, scene.h, ws)
+        assertTrue("[$caseName] Phải nhận diện được tài liệu (conf=${coarse.confidence})", coarse.isDetected)
+
+        val refined = PerspectiveRectifier.refineCornersOnArgb(scene.argb, scene.w, scene.h, coarse)
+
+        val e1 = hypot(refined.topLeft.x - scene.gtTl.x, refined.topLeft.y - scene.gtTl.y)
+        val e2 = hypot(refined.topRight.x - scene.gtTr.x, refined.topRight.y - scene.gtTr.y)
+        val e3 = hypot(refined.bottomRight.x - scene.gtBr.x, refined.bottomRight.y - scene.gtBr.y)
+        val e4 = hypot(refined.bottomLeft.x - scene.gtBl.x, refined.bottomLeft.y - scene.gtBl.y)
+        val meanErr = (e1 + e2 + e3 + e4) * 0.25f
+
+        val (warped, outW, outH) = PerspectiveRectifier.warpArgb(scene.argb, scene.w, scene.h, refined, maxOutputEdge = 1000)
+        val outAspect = outW.toFloat() / outH.toFloat()
+        val aspectRelErr = abs(outAspect - scene.trueAspect) / scene.trueAspect
+
+        DocumentEnhancer.enhanceArgbInPlace(warped, outW, outH, filter)
+
+        println(
+            String.format(
+                "[%s] conf=%.2f meanCornerErr=%.3f (max=%.3f) out=%dx%d aspect=%.3f (true=%.3f, err=%.1f%%) guide=%s",
+                caseName, coarse.confidence, meanErr, max(max(e1, e2), max(e3, e4)),
+                outW, outH, outAspect, scene.trueAspect, aspectRelErr * 100f, coarse.guidance
+            )
+        )
+
+        saveBeforeAfterPng(caseName, scene, refined, warped, outW, outH)
+
+        assertTrue("[$caseName] Sai số góc trung bình phải <= $maxCornerErr, thực tế $meanErr", meanErr <= maxCornerErr)
+        assertTrue("[$caseName] Sai số tỷ lệ 3D phải <= ${maxAspectRelErr * 100}%, thực tế ${aspectRelErr * 100}%", aspectRelErr <= maxAspectRelErr)
+        return refined
+    }
+
+    /**
+     * Xuất ảnh PNG ghép cạnh nhau [BEFORE (có vẽ 4 cạnh & 4 đỉnh xanh lá) | AFTER (đã làm phẳng + lọc)]
+     * hoàn toàn thuần Kotlin + java.util.zip (không phụ thuộc java.awt).
+     */
+    private fun saveBeforeAfterPng(
+        caseName: String,
+        scene: ProjectedScene,
+        corners: DocumentCornersNorm,
+        afterArgb: IntArray,
+        afterW: Int,
+        afterH: Int
+    ) {
+        val dir = visualOutDir ?: return
+        val before = scene.argb.copyOf()
+        val green = (0xFF shl 24) or (0 shl 16) or (235 shl 8) or 118
+        val pts = arrayOf(
+            (corners.topLeft.x * (scene.w - 1)).roundToInt() to (corners.topLeft.y * (scene.h - 1)).roundToInt(),
+            (corners.topRight.x * (scene.w - 1)).roundToInt() to (corners.topRight.y * (scene.h - 1)).roundToInt(),
+            (corners.bottomRight.x * (scene.w - 1)).roundToInt() to (corners.bottomRight.y * (scene.h - 1)).roundToInt(),
+            (corners.bottomLeft.x * (scene.w - 1)).roundToInt() to (corners.bottomLeft.y * (scene.h - 1)).roundToInt()
+        )
+        for (i in 0..3) {
+            val (x0, y0) = pts[i]
+            val (x1, y1) = pts[(i + 1) % 4]
+            drawThickLine(before, scene.w, scene.h, x0, y0, x1, y1, 4, green)
+            drawRect(before, scene.w, scene.h, x0 - 9, y0 - 9, x0 + 9, y0 + 9, green)
+        }
+
+        val targetH = 720
+        val bwScaled = (scene.w * targetH) / scene.h
+        val awScaled = (afterW * targetH) / afterH
+        val outW = bwScaled + awScaled + 24
+        val outH = targetH + 16
+        val combined = IntArray(outW * outH) { (0xFF shl 24) or (28 shl 16) or (28 shl 8) or 30 }
+
+        blitScaled(before, scene.w, scene.h, combined, outW, outH, 8, 8, bwScaled, targetH)
+        blitScaled(afterArgb, afterW, afterH, combined, outW, outH, bwScaled + 16, 8, awScaled, targetH)
+
+        writePng(File(dir, "$caseName.png"), combined, outW, outH)
+    }
+
+    private fun drawThickLine(argb: IntArray, w: Int, h: Int, x0: Int, y0: Int, x1: Int, y1: Int, halfThick: Int, color: Int) {
+        val steps = max(abs(x1 - x0), abs(y1 - y0)).coerceAtLeast(1)
+        for (s in 0..steps) {
+            val x = x0 + ((x1 - x0) * s) / steps
+            val y = y0 + ((y1 - y0) * s) / steps
+            drawRect(argb, w, h, x - halfThick, y - halfThick, x + halfThick, y + halfThick, color)
+        }
+    }
+
+    private fun blitScaled(
+        src: IntArray, sw: Int, sh: Int,
+        dst: IntArray, dw: Int, dh: Int,
+        ox: Int, oy: Int, tw: Int, th: Int
+    ) {
+        for (y in 0 until th) {
+            val sy = (y * sh) / th
+            val dy = oy + y
+            if (dy !in 0 until dh) continue
+            val srcRow = sy * sw
+            val dstRow = dy * dw
+            for (x in 0 until tw) {
+                val sx = (x * sw) / tw
+                val dx = ox + x
+                if (dx in 0 until dw) dst[dstRow + dx] = src[srcRow + sx]
+            }
+        }
+    }
+
+    private fun writePng(file: File, argb: IntArray, w: Int, h: Int) {
+        fun chunk(type: String, data: ByteArray, out: DataOutputStream) {
+            out.writeInt(data.size)
+            val typeBytes = type.toByteArray(Charsets.US_ASCII)
+            out.write(typeBytes)
+            out.write(data)
+            val crc = CRC32()
+            crc.update(typeBytes)
+            crc.update(data)
+            out.writeInt(crc.value.toInt())
+        }
+
+        val ihdr = ByteArrayOutputStream().apply {
+            DataOutputStream(this).apply {
+                writeInt(w)
+                writeInt(h)
+                writeByte(8) // bit depth
+                writeByte(2) // RGB truecolor
+                writeByte(0)
+                writeByte(0)
+                writeByte(0)
+            }
+        }.toByteArray()
+
+        val idatRaw = ByteArrayOutputStream()
+        DeflaterOutputStream(idatRaw).use { def ->
+            val rowBuf = ByteArray(1 + w * 3)
+            for (y in 0 until h) {
+                rowBuf[0] = 0 // filter none
+                val rowOff = y * w
+                var p = 1
+                for (x in 0 until w) {
+                    val c = argb[rowOff + x]
+                    rowBuf[p++] = ((c shr 16) and 0xFF).toByte()
+                    rowBuf[p++] = ((c shr 8) and 0xFF).toByte()
+                    rowBuf[p++] = (c and 0xFF).toByte()
+                }
+                def.write(rowBuf)
+            }
+        }
+
+        DataOutputStream(FileOutputStream(file).buffered()).use { out ->
+            out.write(byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A))
+            chunk("IHDR", ihdr, out)
+            chunk("IDAT", idatRaw.toByteArray(), out)
+            chunk("IEND", ByteArray(0), out)
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // 11 TÌNH HUỐNG THỰC TẾ THEO MA TRẬN NGHIỆM THU
+    // -------------------------------------------------------------------------
+
     @Test
-    fun detectDocument_onDarkDesk_ignoresCornerNoise() {
-        val sw = 120
-        val sh = 160
-        val gray = ByteArray(sw * sh) { 35.toByte() } // Nền bàn tối
-
-        // Vẽ tờ giấy trắng ở vùng x in [20..100], y in [25..135]
-        for (y in 25..135) {
-            for (x in 20..100) {
-                gray[y * sw + x] = 230.toByte()
+    fun case01_straightTopDown_darkDesk() {
+        val scene = renderSyntheticScene(
+            tiltXDeg = 0.0, tiltYDeg = 0.0, rollDeg = 2.0,
+            bgRenderer = { x, y, _, _ ->
+                val v = 42 + ((x * 3 + y * 5) % 10)
+                (0xFF shl 24) or ((v + 12) shl 16) or (v shl 8) or (v - 6)
             }
-        }
-        // Đặt thêm vật sáng nhiễu tách biệt ở góc trên-phải (ví dụ điện thoại / bóng đèn)
-        for (y in 2..14) {
-            for (x in 105..118) {
-                gray[y * sw + x] = 245.toByte()
-            }
-        }
-
-        val ws = DetectionWorkspace()
-        val res = DocumentCropper.detectCornersFromLumaGrid(gray, sw, sh, 480, 640, ws)
-
-        assertTrue("Phải nhận diện được tờ giấy", res.isDetected)
-        assertEquals(20f / (sw - 1), res.topLeft.x, 0.04f)
-        assertEquals(25f / (sh - 1), res.topLeft.y, 0.04f)
-        assertEquals(100f / (sw - 1), res.topRight.x, 0.04f)
-        assertEquals(25f / (sh - 1), res.topRight.y, 0.04f)
-        assertEquals(100f / (sw - 1), res.bottomRight.x, 0.04f)
-        assertEquals(135f / (sh - 1), res.bottomRight.y, 0.04f)
-        assertEquals(20f / (sw - 1), res.bottomLeft.x, 0.04f)
-        assertEquals(135f / (sh - 1), res.bottomLeft.y, 0.04f)
+        )
+        runPipelineAndVerify("01_straight_topdown", scene, DocumentFilter.DOCUMENT, maxCornerErr = 0.025f, maxAspectRelErr = 0.06f)
     }
 
     @Test
-    fun uniformDesk_returnsNotDetected_noFalseCrop() {
-        val sw = 120
-        val sh = 160
-        val gray = ByteArray(sw * sh) { i -> (118 + (i % 5)).toByte() }
-        val res = DocumentCropper.detectCornersFromLumaGrid(gray, sw, sh, 480, 640)
-        assertFalse("Mặt bàn đồng nhất không được báo giả", res.isDetected)
+    fun case02_mildTilt22deg_restores3dAspect() {
+        val scene = renderSyntheticScene(
+            tiltXDeg = 22.0, tiltYDeg = -6.0, rollDeg = 4.0,
+            bgRenderer = { _, _, _, _ -> (0xFF shl 24) or (55 shl 16) or (46 shl 8) or 38 }
+        )
+        runPipelineAndVerify("02_mild_tilt_22deg", scene, DocumentFilter.DOCUMENT, maxCornerErr = 0.03f, maxAspectRelErr = 0.08f)
     }
 
     @Test
-    fun yPlaneWith90DegRotation_mapsPortraitCoordinatesAndRunsFast() {
-        // Cảm biến camera nằm ngang 640x480, xoay 90° CW -> Portrait 480x640
+    fun case03_steepTilt42deg_homographyNoSquash() {
+        val scene = renderSyntheticScene(
+            tiltXDeg = 42.0, tiltYDeg = 10.0, rollDeg = -5.0, scaleFactor = 0.68,
+            bgRenderer = { _, _, _, _ -> (0xFF shl 24) or (48 shl 16) or (44 shl 8) or 42 }
+        )
+        runPipelineAndVerify("03_steep_tilt_42deg", scene, DocumentFilter.DOCUMENT, maxCornerErr = 0.035f, maxAspectRelErr = 0.12f)
+    }
+
+    @Test
+    fun case04_whitePaperOnLightDesk_lowContrast() {
+        val scene = renderSyntheticScene(
+            tiltXDeg = 12.0, tiltYDeg = -4.0, rollDeg = 2.0,
+            bgRenderer = { x, y, _, _ ->
+                val r = (212 + ((x / 12 + y / 18) % 5)).coerceIn(0, 255)
+                val g = (206 + ((x / 14) % 4)).coerceIn(0, 255)
+                val b = 196
+                (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+            }
+        )
+        runPipelineAndVerify("04_white_on_light_desk", scene, DocumentFilter.DOCUMENT, maxCornerErr = 0.035f, maxAspectRelErr = 0.10f)
+    }
+
+    @Test
+    fun case05_patternedBusyBackground_noFalseDetection() {
+        val scene = renderSyntheticScene(
+            tiltXDeg = 14.0, tiltYDeg = 6.0, rollDeg = -6.0,
+            bgRenderer = { x, y, _, _ ->
+                val checker = (((x / 36) + (y / 36)) % 2 == 0)
+                val grain = ((sin(x * 0.08) + cos(y * 0.12)) * 14).toInt()
+                val base = if (checker) 75 else 118
+                val r = (base + 18 + grain).coerceIn(20, 175)
+                val g = (base + grain).coerceIn(20, 165)
+                val b = (base - 14 + grain).coerceIn(20, 155)
+                (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+            }
+        )
+        runPipelineAndVerify("05_patterned_desk", scene, DocumentFilter.DOCUMENT, maxCornerErr = 0.035f, maxAspectRelErr = 0.10f)
+    }
+
+    @Test
+    fun case06_heavyShadowAcrossDocument_andShadowRemoval() {
+        val scene = renderSyntheticScene(
+            tiltXDeg = 16.0, tiltYDeg = -5.0, rollDeg = 3.0,
+            bgRenderer = { _, _, _, _ -> (0xFF shl 24) or (62 shl 16) or (50 shl 8) or 36 },
+            postEffect = { pixels, w, h ->
+                for (y in 0 until h) {
+                    for (x in 0 until w) {
+                        val idx = y * w + x
+                        val d = (y - (h * 0.48 + (x - w * 0.5) * 0.35)) / 45.0
+                        val shadow = if (d <= 0.0) 1.0 else if (d >= 1.0) 0.50 else 1.0 - 0.50 * (d * d * (3.0 - 2.0 * d))
+                        val c = pixels[idx]
+                        val r = (((c shr 16) and 0xFF) * shadow * 1.00).roundToInt().coerceIn(0, 255)
+                        val g = (((c shr 8) and 0xFF) * shadow * 0.94).roundToInt().coerceIn(0, 255)
+                        val b = ((c and 0xFF) * shadow * 0.78).roundToInt().coerceIn(0, 255)
+                        pixels[idx] = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+                    }
+                }
+            }
+        )
+        val refined = runPipelineAndVerify("06_heavy_shadow_doc", scene, DocumentFilter.DOCUMENT, maxCornerErr = 0.035f, maxAspectRelErr = 0.10f)
+
+        val (warpedBw, bwW, bwH) = PerspectiveRectifier.warpArgb(scene.argb, scene.w, scene.h, refined, 1000)
+        DocumentEnhancer.enhanceArgbInPlace(warpedBw, bwW, bwH, DocumentFilter.BW)
+        saveBeforeAfterPng("06b_heavy_shadow_bw", scene, refined, warpedBw, bwW, bwH)
+
+        var topSum = 0L; var botSum = 0L; var cnt = 0
+        for (x in bwW / 4 until (bwW * 3) / 4 step 4) {
+            val topC = warpedBw[(bwH / 6) * bwW + x] and 0xFF
+            val botC = warpedBw[((bwH * 5) / 6) * bwW + x] and 0xFF
+            topSum += topC; botSum += botC; cnt++
+        }
+        val topMean = topSum.toFloat() / cnt
+        val botMean = botSum.toFloat() / cnt
+        println("Shadow removal B&W uniformity: topMean=$topMean, botMean=$botMean")
+        assertTrue("Vùng từng dính bóng đậm phải sáng trắng sạch (> 210), thực tế $botMean", botMean > 210f)
+    }
+
+    @Test
+    fun case07_coloredYellowReceiptOnSameLumaGrayDesk() {
+        val yellowReceipt = IntArray(realDocArgb.size) { i ->
+            val c = realDocArgb[i]
+            val r = (c shr 16) and 0xFF
+            val g = (c shr 8) and 0xFF
+            val b = c and 0xFF
+            val nr = (r * 0.96f).roundToInt().coerceIn(0, 255)
+            val ng = (g * 0.90f).roundToInt().coerceIn(0, 255)
+            val nb = (b * 0.45f).roundToInt().coerceIn(0, 255)
+            (0xFF shl 24) or (nr shl 16) or (ng shl 8) or nb
+        }
+        val scene = renderSyntheticScene(
+            docArgb = yellowReceipt,
+            tiltXDeg = 10.0, tiltYDeg = 5.0,
+            bgRenderer = { _, _, _, _ -> (0xFF shl 24) or (196 shl 16) or (198 shl 8) or 206 }
+        )
+        runPipelineAndVerify("07_yellow_receipt_same_luma", scene, DocumentFilter.GRAYSCALE, maxCornerErr = 0.035f, maxAspectRelErr = 0.10f)
+    }
+
+    @Test
+    fun case08_documentNearImageEdge_noContentClipped() {
+        val scene = renderSyntheticScene(
+            tiltXDeg = 8.0, tiltYDeg = 0.0, scaleFactor = 0.88, offsetY = 0.04,
+            bgRenderer = { _, _, _, _ -> (0xFF shl 24) or (50 shl 16) or (52 shl 8) or 58 }
+        )
+        runPipelineAndVerify("08_near_edge", scene, DocumentFilter.DOCUMENT, maxCornerErr = 0.035f, maxAspectRelErr = 0.10f)
+    }
+
+    @Test
+    fun case09_lowLightNoisyScene() {
+        val rng = Random(42)
+        val scene = renderSyntheticScene(
+            tiltXDeg = 15.0, tiltYDeg = -6.0,
+            bgRenderer = { _, _, _, _ -> (0xFF shl 24) or (30 shl 16) or (32 shl 8) or 36 },
+            postEffect = { pixels, _, _ ->
+                for (i in pixels.indices) {
+                    val c = pixels[i]
+                    val noise = rng.nextInt(-18, 19)
+                    val r = ((((c shr 16) and 0xFF) * 0.55f).roundToInt() + noise).coerceIn(0, 255)
+                    val g = ((((c shr 8) and 0xFF) * 0.55f).roundToInt() + noise).coerceIn(0, 255)
+                    val b = (((c and 0xFF) * 0.55f).roundToInt() + noise).coerceIn(0, 255)
+                    pixels[i] = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+                }
+            }
+        )
+        runPipelineAndVerify("09_low_light_noisy", scene, DocumentFilter.DOCUMENT, maxCornerErr = 0.04f, maxAspectRelErr = 0.12f)
+    }
+
+    @Test
+    fun case10_uniformEmptyDesk_returnsNotDetected() {
+        val sw = 135
+        val sh = 180
+        val y = ByteArray(sw * sh) { i -> (118 + (i % 5)).toByte() }
+        val uv = ByteArray(sw * sh) { 128.toByte() }
+        val res = DocumentBoundaryDetector.detectFromYuvGrid(y, uv, uv, sw, sh, 480, 640)
+        assertFalse("Mặt bàn trống không được nhận diện nhầm", res.isDetected)
+    }
+
+    @Test
+    fun case11_liveYuv90DegRotation_speedAndContinuousFrames() {
         val rawW = 640
         val rawH = 480
-        val data = ByteArray(rawW * rawH) { 30.toByte() }
+        val yData = ByteArray(rawW * rawH) { 35.toByte() }
+        val uvW = rawW / 2
+        val uvH = rawH / 2
+        val uData = ByteArray(uvW * uvH) { 128.toByte() }
+        val vData = ByteArray(uvW * uvH) { 128.toByte() }
 
-        // Tờ giấy ở màn hình Portrait: x' in [96..384] (20%..80%), y' in [96..544] (15%..85%)
-        // Ánh xạ ngược về raw (u, v) với 90° CW: u = y', v = rawH - 1 - x'
         for (py in 96..544) {
             for (px in 96..384) {
                 val u = py
                 val v = rawH - 1 - px
-                data[v * rawW + u] = 225.toByte()
+                yData[v * rawW + u] = 225.toByte()
             }
         }
-        val buf = ByteBuffer.wrap(data)
-        val ws = DetectionWorkspace()
+        val yBuf = ByteBuffer.wrap(yData)
+        val uBuf = ByteBuffer.wrap(uData)
+        val vBuf = ByteBuffer.wrap(vData)
+        val ws = DetectionWorkspace(maxDim = 180)
 
-        // Warm-up JIT
-        repeat(20) {
-            DocumentCropper.detectCornersFromYPlane(buf, rawW, rawH, rawW, 1, 90, ws)
+        repeat(15) {
+            DocumentBoundaryDetector.detectFromYuv(yBuf, uBuf, vBuf, rawW, rawH, rawW, 1, uvW, 1, 90, ws)
         }
 
-        val runs = 100
+        val runs = 60
         val start = System.nanoTime()
         var last = DocumentCornersNorm.notDetected()
         repeat(runs) {
-            last = DocumentCropper.detectCornersFromYPlane(buf, rawW, rawH, rawW, 1, 90, ws)
+            last = DocumentBoundaryDetector.detectFromYuv(yBuf, uBuf, vBuf, rawW, rawH, rawW, 1, uvW, 1, 90, ws)
         }
         val avgMs = (System.nanoTime() - start) / (runs * 1_000_000.0)
-        println(String.format("DocumentCropper Y-plane (640x480 rot90): %.3f ms/frame", avgMs))
+        println(String.format("DocumentBoundaryDetector YUV (640x480 rot90): %.3f ms/frame, conf=%.2f", avgMs, last.confidence))
 
         assertTrue("Phải phát hiện tờ giấy sau xoay 90°", last.isDetected)
         assertEquals(480, last.frameWidth)
         assertEquals(640, last.frameHeight)
-        assertEquals(0.20f, last.topLeft.x, 0.04f)
-        assertEquals(0.15f, last.topLeft.y, 0.04f)
-        assertEquals(0.80f, last.bottomRight.x, 0.04f)
-        assertEquals(0.85f, last.bottomRight.y, 0.04f)
-        assertTrue("Phải chạy < 5ms/frame, thực tế %.2f ms".format(avgMs), avgMs < 5.0)
+        assertEquals(0.20f, last.topLeft.x, 0.03f)
+        assertEquals(0.15f, last.topLeft.y, 0.03f)
+        assertEquals(0.80f, last.bottomRight.x, 0.03f)
+        assertEquals(0.85f, last.bottomRight.y, 0.03f)
+        assertTrue("Phải chạy < 15ms/frame trên JVM, thực tế %.2f ms".format(avgMs), avgMs < 15.0)
     }
 }
