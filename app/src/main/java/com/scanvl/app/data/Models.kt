@@ -12,9 +12,54 @@ import java.util.UUID
  * - HIGH:     giữ nguyên ảnh gốc ≤ 2560px, JPEG 88% -> in ấn sắc nét, xuất PDF ~14ms
  */
 enum class ExportQuality(val label: String, val hint: String, val maxEdgePx: Int, val jpegQuality: Int) {
-    SMALL("Nhỏ", "~1MB", 1500, 72),
-    BALANCED("Cân bằng", "<2MB", 2000, 80),
-    HIGH("Cao", "Rõ nhất", 2560, 88)
+    SMALL("Nhỏ", "~1MB", 1600, 78),
+    BALANCED("Cân bằng", "Rõ nét", 2200, 88),
+    HIGH("Cao", "Siêu nét", 2800, 94)
+}
+
+enum class DocDateOrder(val label: String) {
+    DMY("Ngày-Tháng-Năm"),
+    YMD("Năm-Tháng-Ngày")
+}
+
+/**
+ * Mẫu đặt tên mặc định cho tài liệu mới (tùy chọn Tiền tố + Ngày / Tháng / Năm / Giờ:Phút).
+ */
+data class DocNameTemplate(
+    val prefix: String = "Scan",
+    val includeDay: Boolean = true,
+    val includeMonth: Boolean = true,
+    val includeYear: Boolean = true,
+    val includeTime: Boolean = false,
+    val dateOrder: DocDateOrder = DocDateOrder.DMY,
+    val separator: String = "-"
+) {
+    fun format(timestampMs: Long = System.currentTimeMillis()): String {
+        val cal = java.util.Calendar.getInstance().apply { timeInMillis = timestampMs }
+        val dd = String.format(java.util.Locale.US, "%02d", cal.get(java.util.Calendar.DAY_OF_MONTH))
+        val mm = String.format(java.util.Locale.US, "%02d", cal.get(java.util.Calendar.MONTH) + 1)
+        val yyyy = String.format(java.util.Locale.US, "%04d", cal.get(java.util.Calendar.YEAR))
+        val hh = String.format(java.util.Locale.US, "%02d", cal.get(java.util.Calendar.HOUR_OF_DAY))
+        val min = String.format(java.util.Locale.US, "%02d", cal.get(java.util.Calendar.MINUTE))
+
+        val dateParts = mutableListOf<String>()
+        if (dateOrder == DocDateOrder.YMD) {
+            if (includeYear) dateParts.add(yyyy)
+            if (includeMonth) dateParts.add(mm)
+            if (includeDay) dateParts.add(dd)
+        } else {
+            if (includeDay) dateParts.add(dd)
+            if (includeMonth) dateParts.add(mm)
+            if (includeYear) dateParts.add(yyyy)
+        }
+        val sep = separator.ifEmpty { "-" }
+        val dateStr = dateParts.joinToString(sep)
+        val timeStr = if (includeTime) "${hh}h${min}" else ""
+        val cleanPrefix = prefix.trim()
+
+        val tokens = listOf(cleanPrefix, dateStr, timeStr).filter { it.isNotEmpty() }
+        return if (tokens.isEmpty()) "Scan $dd-$mm-$yyyy" else tokens.joinToString(" ")
+    }
 }
 
 /**

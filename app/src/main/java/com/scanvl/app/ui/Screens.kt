@@ -126,7 +126,9 @@ import com.scanvl.app.camera.ManualCropDialog
 import com.scanvl.app.camera.NormPoint
 import com.scanvl.app.data.CameraScanTab
 import com.scanvl.app.data.CapturedPhoto
+import com.scanvl.app.data.DocDateOrder
 import com.scanvl.app.data.DocFolder
+import com.scanvl.app.data.DocNameTemplate
 import com.scanvl.app.data.DocSortMode
 import com.scanvl.app.data.DocumentFilter
 import com.scanvl.app.data.DocumentStore
@@ -168,6 +170,7 @@ fun ScanVLApp(
     val snackbar = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
     var renameTarget by remember { mutableStateOf<ScanDoc?>(null) }
+    var showNamingSettings by remember { mutableStateOf(false) }
 
     val activeSession = vm.cameraSession
     if (activeSession != null) {
@@ -245,6 +248,7 @@ fun ScanVLApp(
             },
             onSendPdf = { onSendPdf(it.id, vm.currentPdfOptions()) },
             onSendImages = { onSendImages(it.id) },
+            onOpenNamingSettings = { showNamingSettings = true },
             onShowToast = ::showToast
         )
     } else {
@@ -334,10 +338,24 @@ fun ScanVLApp(
     renameTarget?.let { target ->
         RenameDialog(
             initial = target.title,
+            docNameTemplate = vm.docNameTemplate,
             onDismiss = { renameTarget = null },
+            onOpenNamingSettings = { showNamingSettings = true },
             onConfirm = { newTitle ->
                 vm.rename(target.id, newTitle)
                 renameTarget = null
+            }
+        )
+    }
+
+    if (showNamingSettings) {
+        DefaultNamingDialog(
+            initial = vm.docNameTemplate,
+            onDismiss = { showNamingSettings = false },
+            onSave = { tpl ->
+                vm.updateDocNameTemplate(tpl)
+                showNamingSettings = false
+                showToast("Đã lưu mẫu tên mặc định: ${tpl.format()}")
             }
         )
     }
@@ -361,6 +379,7 @@ private fun HomeScreen(
     onTrash: (ScanDoc) -> Unit,
     onSendPdf: (ScanDoc) -> Unit,
     onSendImages: (ScanDoc) -> Unit,
+    onOpenNamingSettings: () -> Unit,
     onShowToast: (String) -> Unit
 ) {
     var tab by remember { mutableStateOf(HomeTab.DOCS) }
@@ -477,6 +496,10 @@ private fun HomeScreen(
                                     DropdownMenuItem(
                                         text = { Text("Quét Sách mở 2 trang") },
                                         onClick = { showSortMenu = false; onScanBook() }
+                                    )
+                                    DropdownMenuItem(
+                                        text = { Text("Mẫu đặt tên mặc định…") },
+                                        onClick = { showSortMenu = false; onOpenNamingSettings() }
                                     )
                                     DropdownMenuItem(
                                         text = { Text(if (vm.autoLaunchCamera) "Mở thẳng Camera: Bật ✓" else "Mở thẳng Camera: Tắt") },
@@ -1209,6 +1232,16 @@ private fun EditorScreen(
                     }
                 },
                 actions = {
+                    FilledTonalButton(
+                        onClick = onAddPages,
+                        shape = RoundedCornerShape(10.dp),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                        modifier = Modifier.height(34.dp).padding(end = 2.dp)
+                    ) {
+                        Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(3.dp))
+                        Text("Quét tiếp", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                    }
                     IconButton(onClick = onUndo, enabled = canUndo) {
                         Icon(painter = painterResource(R.drawable.ic_undo), contentDescription = "Hoàn tác", modifier = Modifier.size(20.dp))
                     }
@@ -1878,6 +1911,37 @@ private fun EditorScreen(
                             }
                         }
                     }
+                    // Thẻ "+ Quét tiếp" ở cuối dải trang (giống CamScanner -> 1 chạm mở Camera nối thêm trang!)
+                    item(key = "__add_more_pages__") {
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.Center,
+                            modifier = Modifier
+                                .fillMaxHeight()
+                                .aspectRatio(0.78f)
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f))
+                                .border(
+                                    width = 1.5.dp,
+                                    color = MaterialTheme.colorScheme.primary,
+                                    shape = RoundedCornerShape(10.dp)
+                                )
+                                .clickable(onClick = onAddPages)
+                        ) {
+                            Icon(
+                                Icons.Default.Add,
+                                contentDescription = "Quét tiếp",
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(22.dp)
+                            )
+                            Text(
+                                "Quét tiếp",
+                                color = MaterialTheme.colorScheme.primary,
+                                fontSize = 9.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                    }
                 }
             }
         }
@@ -2036,39 +2100,140 @@ private fun EditorSliderRow(
 }
 
 // =====================================================================
-// ĐỔI TÊN – tự focus, bôi đen sẵn toàn bộ, bàn phím bật ngay, Enter là lưu
+// ĐỔI TÊN THÔNG MINH – Tùy chọn chèn Ngày/Tháng/Năm 1 chạm + Cài mẫu tên mặc định
 // =====================================================================
 @Composable
-private fun RenameDialog(initial: String, onDismiss: () -> Unit, onConfirm: (String) -> Unit) {
+private fun RenameDialog(
+    initial: String,
+    docNameTemplate: DocNameTemplate,
+    onDismiss: () -> Unit,
+    onOpenNamingSettings: () -> Unit,
+    onConfirm: (String) -> Unit
+) {
     var value by remember { mutableStateOf(TextFieldValue(initial, selection = TextRange(0, initial.length))) }
     val focusRequester = remember { FocusRequester() }
     val keyboard = LocalSoftwareKeyboardController.current
 
+    val nowMs = remember { System.currentTimeMillis() }
+    val cal = remember(nowMs) { java.util.Calendar.getInstance().apply { timeInMillis = nowMs } }
+    val dd = remember(cal) { String.format(Locale.US, "%02d", cal.get(java.util.Calendar.DAY_OF_MONTH)) }
+    val mm = remember(cal) { String.format(Locale.US, "%02d", cal.get(java.util.Calendar.MONTH) + 1) }
+    val yyyy = remember(cal) { String.format(Locale.US, "%04d", cal.get(java.util.Calendar.YEAR)) }
+    val hhmm = remember(cal) {
+        String.format(Locale.US, "%02dh%02d", cal.get(java.util.Calendar.HOUR_OF_DAY), cal.get(java.util.Calendar.MINUTE))
+    }
+
+    val defaultSample = remember(docNameTemplate, nowMs) { docNameTemplate.format(nowMs) }
+    val quickTemplates = remember(docNameTemplate, nowMs) {
+        listOf(
+            "Mẫu mặc định" to defaultSample,
+            "Ngày-Tháng-Năm" to "$dd-$mm-$yyyy",
+            "Tháng-Năm" to "$mm-$yyyy",
+            "Năm" to yyyy,
+            "Năm-Tháng-Ngày" to "$yyyy-$mm-$dd",
+            "Ngày Giờ" to "$dd-$mm $hhmm"
+        )
+    }
+
+    fun setFullText(newText: String) {
+        value = TextFieldValue(newText, selection = TextRange(newText.length))
+    }
+
+    fun appendToken(token: String) {
+        val cur = value.text.trimEnd()
+        val next = if (cur.isEmpty()) token else "$cur $token"
+        value = TextFieldValue(next, selection = TextRange(next.length))
+    }
+
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("Đổi tên tài liệu") },
+        title = { Text("Đổi tên tài liệu", fontWeight = FontWeight.Bold) },
         text = {
-            OutlinedTextField(
-                value = value,
-                onValueChange = { value = it },
-                singleLine = true,
-                keyboardOptions = KeyboardOptions(
-                    capitalization = KeyboardCapitalization.Sentences,
-                    imeAction = ImeAction.Done
-                ),
-                keyboardActions = KeyboardActions(onDone = { onConfirm(value.text) }),
-                trailingIcon = {
-                    if (value.text.isNotEmpty()) {
-                        IconButton(onClick = { value = TextFieldValue("") }) {
-                            Icon(Icons.Default.Close, contentDescription = "Xóa chữ")
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                OutlinedTextField(
+                    value = value,
+                    onValueChange = { value = it },
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(
+                        capitalization = KeyboardCapitalization.Sentences,
+                        imeAction = ImeAction.Done
+                    ),
+                    keyboardActions = KeyboardActions(onDone = { if (value.text.isNotBlank()) onConfirm(value.text) }),
+                    trailingIcon = {
+                        if (value.text.isNotEmpty()) {
+                            IconButton(onClick = { value = TextFieldValue("") }) {
+                                Icon(Icons.Default.Close, contentDescription = "Xóa chữ")
+                            }
                         }
+                    },
+                    modifier = Modifier.fillMaxWidth().focusRequester(focusRequester)
+                )
+
+                Text("Chọn nhanh theo Ngày / Tháng / Năm:", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    items(quickTemplates) { (label, formatted) ->
+                        FilterChip(
+                            selected = value.text == formatted,
+                            onClick = { setFullText(formatted) },
+                            label = { Text("$label ($formatted)", fontSize = 11.sp, maxLines = 1) },
+                            modifier = Modifier.height(30.dp)
+                        )
                     }
-                },
-                modifier = Modifier.fillMaxWidth().focusRequester(focusRequester)
-            )
+                }
+
+                Text("Hoặc chèn thêm vào cuối tên:", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    item {
+                        FilterChip(
+                            selected = false,
+                            onClick = { appendToken(dd) },
+                            label = { Text("+ Ngày ($dd)", fontSize = 11.sp) },
+                            modifier = Modifier.height(28.dp)
+                        )
+                    }
+                    item {
+                        FilterChip(
+                            selected = false,
+                            onClick = { appendToken(mm) },
+                            label = { Text("+ Tháng ($mm)", fontSize = 11.sp) },
+                            modifier = Modifier.height(28.dp)
+                        )
+                    }
+                    item {
+                        FilterChip(
+                            selected = false,
+                            onClick = { appendToken(yyyy) },
+                            label = { Text("+ Năm ($yyyy)", fontSize = 11.sp) },
+                            modifier = Modifier.height(28.dp)
+                        )
+                    }
+                    item {
+                        FilterChip(
+                            selected = false,
+                            onClick = { appendToken("$dd-$mm-$yyyy") },
+                            label = { Text("+ $dd-$mm-$yyyy", fontSize = 11.sp) },
+                            modifier = Modifier.height(28.dp)
+                        )
+                    }
+                }
+
+                OutlinedButton(
+                    onClick = onOpenNamingSettings,
+                    shape = RoundedCornerShape(10.dp),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Icon(Icons.Default.Edit, contentDescription = null, modifier = Modifier.size(15.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("Cài mẫu tên mặc định (Ngày/Tháng/Năm)…", fontSize = 12.sp)
+                }
+            }
         },
         confirmButton = {
-            TextButton(onClick = { onConfirm(value.text) }, enabled = value.text.isNotBlank()) { Text("Lưu") }
+            Button(onClick = { onConfirm(value.text) }, enabled = value.text.isNotBlank()) { Text("Lưu") }
         },
         dismissButton = { TextButton(onClick = onDismiss) { Text("Hủy") } }
     )

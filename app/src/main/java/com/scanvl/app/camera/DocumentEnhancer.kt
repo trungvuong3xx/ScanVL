@@ -47,8 +47,9 @@ object DocumentEnhancer {
 
         if (filter == DocumentFilter.ORIGINAL) {
             applyBrightnessContrastArgb(pixels, cb, cc)
-            if (cd > 52) {
-                applyGentleUnsharpMask(pixels, width, height, amount = (cd - 50) * 0.020f, threshold = 7)
+            val origUsm = if (cd > 0) 0.35f * (cd / 50f) else 0f
+            if (origUsm > 0.05f) {
+                applyGentleUnsharpMask(pixels, width, height, amount = origUsm, threshold = 5)
             }
             return
         }
@@ -161,13 +162,14 @@ object DocumentEnhancer {
 
         val invScaleX = (bw - 1).toFloat() / (width - 1).coerceAtLeast(1)
         val invScaleY = (bh - 1).toFloat() / (height - 1).coerceAtLeast(1)
+        val inkP2 = estimateNormalizedInkP2Argb(pixels, width, height, bgR, bgG, bgB, bw, bh, invScaleX, invScaleY)
 
         when (filter) {
-            DocumentFilter.DOCUMENT -> applyDocumentMode(pixels, width, height, bgR, bgG, bgB, bw, bh, invScaleX, invScaleY, isSuper = false, cb, cc, cd)
-            DocumentFilter.SUPER -> applyDocumentMode(pixels, width, height, bgR, bgG, bgB, bw, bh, invScaleX, invScaleY, isSuper = true, cb, cc, cd)
+            DocumentFilter.DOCUMENT -> applyDocumentMode(pixels, width, height, bgR, bgG, bgB, bw, bh, invScaleX, invScaleY, isSuper = false, inkP2, cb, cc, cd)
+            DocumentFilter.SUPER -> applyDocumentMode(pixels, width, height, bgR, bgG, bgB, bw, bh, invScaleX, invScaleY, isSuper = true, inkP2, cb, cc, cd)
             DocumentFilter.LIGHTEN -> applyLightenMode(pixels, width, height, bgR, bgG, bgB, bw, bh, invScaleX, invScaleY, cb, cc, cd)
-            DocumentFilter.GRAYSCALE -> applyGrayscaleMode(pixels, width, height, bgR, bgG, bgB, bw, bh, invScaleX, invScaleY, cb, cc, cd)
-            DocumentFilter.BW -> applyBlackWhiteMode(pixels, width, height, bgR, bgG, bgB, bw, bh, invScaleX, invScaleY, cb, cc)
+            DocumentFilter.GRAYSCALE -> applyGrayscaleMode(pixels, width, height, bgR, bgG, bgB, bw, bh, invScaleX, invScaleY, inkP2, cb, cc, cd)
+            DocumentFilter.BW -> applyBlackWhiteMode(pixels, width, height, bgR, bgG, bgB, bw, bh, invScaleX, invScaleY, cb, cc, cd)
             DocumentFilter.ORIGINAL -> Unit
         }
     }
@@ -354,21 +356,60 @@ object DocumentEnhancer {
         }
     }
 
+    private fun estimateNormalizedInkP2Argb(
+        pixels: IntArray, width: Int, height: Int,
+        bgR: FloatArray, bgG: FloatArray, bgB: FloatArray,
+        bw: Int, bh: Int, invScaleX: Float, invScaleY: Float
+    ): Int {
+        val hist = IntArray(256)
+        var total = 0
+        val stepY = max(1, height / 72)
+        val stepX = max(1, width / 72)
+        var y = stepY
+        while (y < height - stepY) {
+            val by = min(bh - 1, (y * invScaleY).toInt())
+            val rowBg = by * bw
+            val rowOff = y * width
+            var x = stepX
+            while (x < width - stepX) {
+                val bx = min(bw - 1, (x * invScaleX).toInt())
+                val bgY = max(36f, 0.299f * bgR[rowBg + bx] + 0.587f * bgG[rowBg + bx] + 0.114f * bgB[rowBg + bx])
+                val c = pixels[rowOff + x]
+                val lum = 0.299f * ((c shr 16) and 0xFF) + 0.587f * ((c shr 8) and 0xFF) + 0.114f * (c and 0xFF)
+                val v = (lum * 252f / bgY).roundToInt().coerceIn(0, 255)
+                hist[v]++
+                total++
+                x += stepX
+            }
+            y += stepY
+        }
+        if (total < 64) return 40
+        val target = max(1, (total * 2) / 100)
+        var acc = 0
+        for (v in 0..255) {
+            acc += hist[v]
+            if (acc >= target) return v
+        }
+        return 40
+    }
+
     private fun applyDocumentMode(
         pixels: IntArray, w: Int, h: Int,
         bgR: FloatArray, bgG: FloatArray, bgB: FloatArray,
         bw: Int, bh: Int, invScaleX: Float, invScaleY: Float,
-        isSuper: Boolean,
+        isSuper: Boolean, inkP2: Int,
         brightness: Int, contrast: Int, detail: Int
     ) {
-        val blackPt = if (isSuper) 56 else 28
-        val whitePt = if (isSuper) 218 else 230
-        val darkSlope = if (isSuper) 0.24f else 0.36f
-        val midT = if (isSuper) 0.62f else 0.50f
-        val powLow = if (isSuper) 1.62 else 1.36
-        val powHigh = if (isSuper) 1.35 else 1.38
-        val satBoost = if (isSuper) 1.18f else 1.15f
-        val normGain = if (isSuper) 253f else 252f
+        val baseBlack = if (isSuper) 64 else 44
+        val adaptiveLift = if (inkP2 in 43..174) ((inkP2 - 42) * (if (isSuper) 0.68f else 0.58f)).roundToInt() else 0
+        val blackPt = min(if (isSuper) 96 else 74, baseBlack + adaptiveLift)
+        val whitePt = if (isSuper) 212 else 222
+        val darkSlope = if (isSuper) 0.20f else 0.28f
+        val midT = if (isSuper) 0.66f else 0.58f
+        val powLow = if (isSuper) 1.80 else 1.56
+        val powHigh = if (isSuper) 1.38 else 1.40
+        val satBoost = if (isSuper) 1.30f else 1.25f
+        val normGain = if (isSuper) 254f else 252f
 
         val lut = IntArray(256) { v ->
             when {
@@ -435,9 +476,9 @@ object DocumentEnhancer {
         }
 
         applyBrightnessContrastArgb(pixels, brightness, contrast)
-        val usmAmt = (if (isSuper) 1.65f else 1.28f) * (detail / 50f)
+        val usmAmt = (if (isSuper) 1.85f else 1.40f) * (detail / 50f)
         if (usmAmt > 0.05f) {
-            applyGentleUnsharpMask(pixels, w, h, amount = usmAmt, threshold = if (isSuper) 5 else 6)
+            applyGentleUnsharpMask(pixels, w, h, amount = usmAmt, threshold = 3)
         }
     }
 
@@ -447,6 +488,21 @@ object DocumentEnhancer {
         bw: Int, bh: Int, invScaleX: Float, invScaleY: Float,
         brightness: Int, contrast: Int, detail: Int
     ) {
+        val lightLut = IntArray(256) { v ->
+            when {
+                v >= 242 -> 255
+                v <= 16 -> (v * 0.55f).roundToInt()
+                else -> {
+                    val t = (v - 16).toFloat() / (242f - 16f)
+                    val curved = if (t < 0.5f) {
+                        0.5f * (2f * t).toDouble().pow(1.22).toFloat()
+                    } else {
+                        1f - 0.5f * (2f * (1f - t)).toDouble().pow(1.16).toFloat()
+                    }
+                    (curved * 255f).roundToInt().coerceIn(0, 255)
+                }
+            }
+        }
         var idx = 0
         for (y in 0 until h) {
             val fy = y * invScaleY
@@ -457,24 +513,32 @@ object DocumentEnhancer {
                 val x0 = fx.toInt(); val x1 = min(x0 + 1, bw - 1); val wx = fx - x0
                 val w00 = (1f - wx) * (1f - wy); val w10 = wx * (1f - wy)
                 val w01 = (1f - wx) * wy; val w11 = wx * wy
-                val bR = (bgR[r0 + x0] * w00 + bgR[r0 + x1] * w10 + bgR[r1 + x0] * w01 + bgR[r1 + x1] * w11).coerceAtLeast(48f)
-                val bG = (bgG[r0 + x0] * w00 + bgG[r0 + x1] * w10 + bgG[r1 + x0] * w01 + bgG[r1 + x1] * w11).coerceAtLeast(48f)
-                val bB = (bgB[r0 + x0] * w00 + bgB[r0 + x1] * w10 + bgB[r1 + x0] * w01 + bgB[r1 + x1] * w11).coerceAtLeast(48f)
+                val bR = (bgR[r0 + x0] * w00 + bgR[r0 + x1] * w10 + bgR[r1 + x0] * w01 + bgR[r1 + x1] * w11).coerceAtLeast(44f)
+                val bG = (bgG[r0 + x0] * w00 + bgG[r0 + x1] * w10 + bgG[r1 + x0] * w01 + bgG[r1 + x1] * w11).coerceAtLeast(44f)
+                val bB = (bgB[r0 + x0] * w00 + bgB[r0 + x1] * w10 + bgB[r1 + x0] * w01 + bgB[r1 + x1] * w11).coerceAtLeast(44f)
                 val c = pixels[idx]
                 val r = (c shr 16) and 0xFF; val g = (c shr 8) and 0xFF; val b = c and 0xFF
-                val nr = min(255f, (r * 246f) / bR)
-                val ng = min(255f, (g * 246f) / bG)
-                val nb = min(255f, (b * 246f) / bB)
-                val rr = (nr * 0.58f + min(255f, r * 1.08f + 6f) * 0.42f).roundToInt().coerceIn(0, 255)
-                val gg = (ng * 0.58f + min(255f, g * 1.08f + 6f) * 0.42f).roundToInt().coerceIn(0, 255)
-                val bb = (nb * 0.58f + min(255f, b * 1.08f + 6f) * 0.42f).roundToInt().coerceIn(0, 255)
-                pixels[idx++] = (0xFF shl 24) or (rr shl 16) or (gg shl 8) or bb
+                val nr = min(255f, (r * 248f) / bR)
+                val ng = min(255f, (g * 248f) / bG)
+                val nb = min(255f, (b * 248f) / bB)
+                val mr = (nr * 0.68f + r * 0.32f).roundToInt().coerceIn(0, 255)
+                val mg = (ng * 0.68f + g * 0.32f).roundToInt().coerceIn(0, 255)
+                val mb = (nb * 0.68f + b * 0.32f).roundToInt().coerceIn(0, 255)
+                var lr = lightLut[mr]; var lg = lightLut[mg]; var lb = lightLut[mb]
+                val mx = max(lr, max(lg, lb)); val mn = min(lr, min(lg, lb))
+                if (mx - mn > 18 && mx < 252) {
+                    val mean = (lr + lg + lb) / 3f
+                    lr = (mean + (lr - mean) * 1.14f).roundToInt().coerceIn(0, 255)
+                    lg = (mean + (lg - mean) * 1.14f).roundToInt().coerceIn(0, 255)
+                    lb = (mean + (lb - mean) * 1.14f).roundToInt().coerceIn(0, 255)
+                }
+                pixels[idx++] = (0xFF shl 24) or (lr shl 16) or (lg shl 8) or lb
             }
         }
         applyBrightnessContrastArgb(pixels, brightness, contrast)
-        val usmAmt = 0.52f * (detail / 50f)
+        val usmAmt = 1.05f * (detail / 50f)
         if (usmAmt > 0.05f) {
-            applyGentleUnsharpMask(pixels, w, h, amount = usmAmt, threshold = 7)
+            applyGentleUnsharpMask(pixels, w, h, amount = usmAmt, threshold = 3)
         }
     }
 
@@ -482,8 +546,27 @@ object DocumentEnhancer {
         pixels: IntArray, w: Int, h: Int,
         bgR: FloatArray, bgG: FloatArray, bgB: FloatArray,
         bw: Int, bh: Int, invScaleX: Float, invScaleY: Float,
+        inkP2: Int,
         brightness: Int, contrast: Int, detail: Int
     ) {
+        val gLift = if (inkP2 in 43..174) ((inkP2 - 42) * 0.50f).roundToInt() else 0
+        val gBlack = min(68, 38 + gLift)
+        val gWhite = 224
+        val gLut = IntArray(256) { v ->
+            when {
+                v >= gWhite -> 255
+                v <= gBlack -> (v * 0.28f).roundToInt()
+                else -> {
+                    val t = (v - gBlack).toFloat() / (gWhite - gBlack).toFloat()
+                    val curved = if (t < 0.56f) {
+                        0.5f * (t / 0.56f).toDouble().pow(1.48).toFloat()
+                    } else {
+                        1f - 0.5f * ((1f - t) / 0.44f).toDouble().pow(1.35).toFloat()
+                    }
+                    (curved * 255f).roundToInt().coerceIn(0, 255)
+                }
+            }
+        }
         var idx = 0
         for (y in 0 until h) {
             val fy = y * invScaleY
@@ -514,16 +597,15 @@ object DocumentEnhancer {
                 val b = c and 0xFF
                 val lum = 0.2126f * r + 0.7152f * g + 0.0722f * b
 
-                var norm = (lum * 252f / bgY).coerceIn(0f, 255f)
-                norm = ((norm - 14f) * (255f / (236f - 14f))).coerceIn(0f, 255f)
-                val gv = norm.roundToInt()
+                val norm = (lum * 252f / bgY).roundToInt().coerceIn(0, 255)
+                val gv = gLut[norm]
                 pixels[idx++] = (0xFF shl 24) or (gv shl 16) or (gv shl 8) or gv
             }
         }
         applyBrightnessContrastArgb(pixels, brightness, contrast)
-        val usmAmt = 0.65f * (detail / 50f)
+        val usmAmt = 1.25f * (detail / 50f)
         if (usmAmt > 0.05f) {
-            applyGentleUnsharpMask(pixels, w, h, amount = usmAmt, threshold = 7)
+            applyGentleUnsharpMask(pixels, w, h, amount = usmAmt, threshold = 3)
         }
     }
 
@@ -531,11 +613,12 @@ object DocumentEnhancer {
         pixels: IntArray, w: Int, h: Int,
         bgR: FloatArray, bgG: FloatArray, bgB: FloatArray,
         bw: Int, bh: Int, invScaleX: Float, invScaleY: Float,
-        brightness: Int, contrast: Int
+        brightness: Int, contrast: Int, detail: Int
     ) {
+        applyGentleUnsharpMask(pixels, w, h, amount = 1.15f * (detail / 50f), threshold = 4)
         val threshShift = -brightness * 0.65f
-        val bandHalf = max(14f, 41f - contrast * 0.55f)
-        val mid = (173f + threshShift).coerceIn(90f, 225f)
+        val bandHalf = max(12f, 28f - contrast * 0.45f)
+        val mid = (184f + threshShift).coerceIn(95f, 228f)
         val loT = mid - bandHalf
         val hiT = mid + bandHalf
 
@@ -585,43 +668,54 @@ object DocumentEnhancer {
     }
 
     private fun applyGentleUnsharpMask(pixels: IntArray, w: Int, h: Int, amount: Float, threshold: Int) {
-        if (w < 3 || h < 3) return
-        val prevRow = IntArray(w)
-        val curRow = IntArray(w)
-        System.arraycopy(pixels, 0, prevRow, 0, w)
-        System.arraycopy(pixels, w, curRow, 0, w)
-
-        for (y in 1 until h - 1) {
+        if (w < 5 || h < 5 || amount <= 0.02f) return
+        // Separable 5-tap [1, 2, 2, 2, 1] / 8 blur (radius 2px -> matches real smartphone optical PSF)
+        val horiz = IntArray(w * h)
+        for (y in 0 until h) {
             val rowOff = y * w
-            val nextOff = (y + 1) * w
-            for (x in 1 until w - 1) {
-                val c = curRow[x]
+            for (x in 0 until w) {
+                val c0 = pixels[rowOff + max(0, x - 2)]
+                val c1 = pixels[rowOff + max(0, x - 1)]
+                val c2 = pixels[rowOff + x]
+                val c3 = pixels[rowOff + min(w - 1, x + 1)]
+                val c4 = pixels[rowOff + min(w - 1, x + 2)]
+                val r = (((c0 shr 16) and 0xFF) + (((c1 shr 16) and 0xFF) + ((c2 shr 16) and 0xFF) + ((c3 shr 16) and 0xFF)) * 2 + ((c4 shr 16) and 0xFF) + 4) shr 3
+                val g = (((c0 shr 8) and 0xFF) + (((c1 shr 8) and 0xFF) + ((c2 shr 8) and 0xFF) + ((c3 shr 8) and 0xFF)) * 2 + ((c4 shr 8) and 0xFF) + 4) shr 3
+                val b = ((c0 and 0xFF) + ((c1 and 0xFF) + (c2 and 0xFF) + (c3 and 0xFF)) * 2 + (c4 and 0xFF) + 4) shr 3
+                horiz[rowOff + x] = (r shl 16) or (g shl 8) or b
+            }
+        }
+        val darkGain = amount * 1.30f
+        val lightGain = amount * 0.55f
+        for (y in 0 until h) {
+            val rm2 = max(0, y - 2) * w
+            val rm1 = max(0, y - 1) * w
+            val r0 = y * w
+            val rp1 = min(h - 1, y + 1) * w
+            val rp2 = min(h - 1, y + 2) * w
+            for (x in 0 until w) {
+                val c = pixels[r0 + x]
                 val r = (c shr 16) and 0xFF
                 val g = (c shr 8) and 0xFF
                 val b = c and 0xFF
-                if (r >= 246 && g >= 246 && b >= 246) continue
 
-                val up = prevRow[x]
-                val dn = pixels[nextOff + x]
-                val lf = curRow[x - 1]
-                val rt = curRow[x + 1]
+                val h0 = horiz[rm2 + x]; val h1 = horiz[rm1 + x]; val h2 = horiz[r0 + x]
+                val h3 = horiz[rp1 + x]; val h4 = horiz[rp2 + x]
+                val blurR = (((h0 shr 16) and 0xFF) + (((h1 shr 16) and 0xFF) + ((h2 shr 16) and 0xFF) + ((h3 shr 16) and 0xFF)) * 2 + ((h4 shr 16) and 0xFF) + 4) shr 3
+                val blurG = (((h0 shr 8) and 0xFF) + (((h1 shr 8) and 0xFF) + ((h2 shr 8) and 0xFF) + ((h3 shr 8) and 0xFF)) * 2 + ((h4 shr 8) and 0xFF) + 4) shr 3
+                val blurB = ((h0 and 0xFF) + ((h1 and 0xFF) + (h2 and 0xFF) + (h3 and 0xFF)) * 2 + (h4 and 0xFF) + 4) shr 3
 
-                val blurR = (r * 4 + ((up shr 16) and 0xFF) + ((dn shr 16) and 0xFF) + ((lf shr 16) and 0xFF) + ((rt shr 16) and 0xFF)) shr 3
-                val blurG = (g * 4 + ((up shr 8) and 0xFF) + ((dn shr 8) and 0xFF) + ((lf shr 8) and 0xFF) + ((rt shr 8) and 0xFF)) shr 3
-                val blurB = (b * 4 + (up and 0xFF) + (dn and 0xFF) + (lf and 0xFF) + (rt and 0xFF)) shr 3
-
+                if (r >= 246 && g >= 246 && b >= 246 && blurR >= 244 && blurG >= 244 && blurB >= 244) continue
                 val dr = r - blurR
                 val dg = g - blurG
                 val db = b - blurB
                 if (abs(dr) > threshold || abs(dg) > threshold || abs(db) > threshold) {
-                    val nr = (r + dr * amount).roundToInt().coerceIn(0, 255)
-                    val ng = (g + dg * amount).roundToInt().coerceIn(0, 255)
-                    val nb = (b + db * amount).roundToInt().coerceIn(0, 255)
-                    pixels[rowOff + x] = (0xFF shl 24) or (nr shl 16) or (ng shl 8) or nb
+                    val nr = (r + dr * (if (dr < 0) darkGain else lightGain)).roundToInt().coerceIn(0, 255)
+                    val ng = (g + dg * (if (dg < 0) darkGain else lightGain)).roundToInt().coerceIn(0, 255)
+                    val nb = (b + db * (if (db < 0) darkGain else lightGain)).roundToInt().coerceIn(0, 255)
+                    pixels[r0 + x] = (0xFF shl 24) or (nr shl 16) or (ng shl 8) or nb
                 }
             }
-            System.arraycopy(curRow, 0, prevRow, 0, w)
-            System.arraycopy(pixels, nextOff, curRow, 0, w)
         }
     }
 

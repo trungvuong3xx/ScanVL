@@ -42,6 +42,8 @@ data class ProcessPhotoResult(
 object DocumentCropper {
 
     private const val REFINE_MAX_DIM = 800
+    // Giữ độ phân giải cao từ camera 12MP trước khi cắt phối cảnh để chữ nhỏ không bao giờ bị nhòe!
+    private const val RAW_DECODE_MAX_EDGE = 3840
 
     /**
      * Phát hiện 4 góc trên một [Bitmap] bất kỳ (ưu tiên Neural DocAligner -> tinh chỉnh sub-pixel).
@@ -173,7 +175,7 @@ object DocumentCropper {
         signatures: List<SignaturePlacement> = emptyList(),
         watermark: WatermarkSpec? = null,
         signatureDir: File? = null,
-        jpegQuality: Int = 88
+        jpegQuality: Int = 93
     ): ProcessPhotoResult? {
         val startMs = SystemClock.elapsedRealtime()
         if (!rawFile.exists()) return null
@@ -220,12 +222,12 @@ object DocumentCropper {
             }
         }
 
-        val (source, normalizedRaw) = decodeBoundedBitmap(rawFile, ExportQuality.HIGH.maxEdgePx)
+        val (source, normalizedRaw) = decodeBoundedBitmap(rawFile, RAW_DECODE_MAX_EDGE)
         if (source == null) return null
 
         try {
             if (normalizedRaw) {
-                saveBitmapAtomic(source, rawFile, ExportQuality.HIGH.jpegQuality)
+                saveBitmapAtomic(source, rawFile, 95)
             }
 
             val resolvedCorners: DocumentCornersNorm?
@@ -299,9 +301,9 @@ object DocumentCropper {
                 source to (source.width.toFloat() / source.height.coerceAtLeast(1).toFloat())
             }
 
-            // Lưu tầng trung gian `_trimmed` để đổi bộ lọc / thanh trượt / overlay siêu nhanh (< 80ms)
+            // Lưu tầng trung gian `_trimmed` chất lượng cao (95%) để đổi bộ lọc siêu nhanh mà không suy hao độ nét
             if (trimmedFile != null) {
-                saveBitmapAtomic(warped, trimmedFile, 90)
+                saveBitmapAtomic(warped, trimmedFile, 95)
             }
 
             // Tẩy thông minh (nếu có) -> Nâng cao chất lượng (6 bộ lọc + 3 thanh trượt) -> Vẽ overlay

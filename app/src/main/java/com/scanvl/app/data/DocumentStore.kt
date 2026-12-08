@@ -135,6 +135,33 @@ class DocumentStore(context: Context) {
         get() = prefs.getBoolean(KEY_PDF_PAGE_NUMS, false)
         set(value) = prefs.edit().putBoolean(KEY_PDF_PAGE_NUMS, value).apply()
 
+    var docNameTemplate: DocNameTemplate
+        get() {
+            val order = prefs.getString(KEY_NAME_ORDER, null)?.let { n ->
+                DocDateOrder.entries.firstOrNull { it.name == n }
+            } ?: DocDateOrder.DMY
+            return DocNameTemplate(
+                prefix = prefs.getString(KEY_NAME_PREFIX, "Scan") ?: "Scan",
+                includeDay = prefs.getBoolean(KEY_NAME_DAY, true),
+                includeMonth = prefs.getBoolean(KEY_NAME_MONTH, true),
+                includeYear = prefs.getBoolean(KEY_NAME_YEAR, true),
+                includeTime = prefs.getBoolean(KEY_NAME_TIME, false),
+                dateOrder = order,
+                separator = prefs.getString(KEY_NAME_SEP, "-") ?: "-"
+            )
+        }
+        set(value) {
+            prefs.edit()
+                .putString(KEY_NAME_PREFIX, value.prefix)
+                .putBoolean(KEY_NAME_DAY, value.includeDay)
+                .putBoolean(KEY_NAME_MONTH, value.includeMonth)
+                .putBoolean(KEY_NAME_YEAR, value.includeYear)
+                .putBoolean(KEY_NAME_TIME, value.includeTime)
+                .putString(KEY_NAME_ORDER, value.dateOrder.name)
+                .putString(KEY_NAME_SEP, value.separator)
+                .apply()
+        }
+
     // ---------------------------------------------------------------------
     // Thư mục (Folders)
     // ---------------------------------------------------------------------
@@ -855,6 +882,13 @@ class DocumentStore(context: Context) {
         private const val KEY_PDF_ORIENTATION = "pdf_orientation"
         private const val KEY_PDF_MARGIN = "pdf_add_margin"
         private const val KEY_PDF_PAGE_NUMS = "pdf_show_page_nums"
+        private const val KEY_NAME_PREFIX = "doc_name_prefix"
+        private const val KEY_NAME_DAY = "doc_name_day"
+        private const val KEY_NAME_MONTH = "doc_name_month"
+        private const val KEY_NAME_YEAR = "doc_name_year"
+        private const val KEY_NAME_TIME = "doc_name_time"
+        private const val KEY_NAME_ORDER = "doc_name_order"
+        private const val KEY_NAME_SEP = "doc_name_sep"
 
         fun safeFileName(title: String): String =
             title.replace(Regex("[\\\\/:*?\"<>|\\n\\r\\t]"), "_").trim().trim('.').ifEmpty { "ScanVL" }.take(80)

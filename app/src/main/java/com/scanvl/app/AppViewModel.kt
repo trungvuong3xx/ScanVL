@@ -19,6 +19,7 @@ import com.scanvl.app.data.CameraScanTab
 import com.scanvl.app.data.CameraSession
 import com.scanvl.app.data.CapturedPhoto
 import com.scanvl.app.data.DocFolder
+import com.scanvl.app.data.DocNameTemplate
 import com.scanvl.app.data.DocSortMode
 import com.scanvl.app.data.DocumentFilter
 import com.scanvl.app.data.DocumentStore
@@ -87,6 +88,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     var pdfAddMargin by mutableStateOf(store.pdfAddMargin)
         private set
     var pdfShowPageNumbers by mutableStateOf(store.pdfShowPageNumbers)
+        private set
+    var docNameTemplate by mutableStateOf(store.docNameTemplate)
         private set
     var autoLaunchCamera by mutableStateOf(store.autoLaunchCamera)
         private set
@@ -179,6 +182,23 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val next = !pdfShowPageNumbers
         pdfShowPageNumbers = next
         store.pdfShowPageNumbers = next
+    }
+
+    fun updateDocNameTemplate(template: DocNameTemplate) {
+        docNameTemplate = template
+        store.docNameTemplate = template
+    }
+
+    fun generateDefaultDocTitle(timestampMs: Long = System.currentTimeMillis()): String =
+        docNameTemplate.format(timestampMs)
+
+    /** Đóng bảng gửi nhanh và chuyển sang chế độ chụp liên tục để quét thêm trang ngay lập tức. */
+    fun continueScanningInSession() {
+        quickSendPhotoId = null
+        val cur = cameraSession
+        if (cur != null && cur.tab == CameraScanTab.SINGLE && cur.retakePageId == null) {
+            cameraSession = cur.copy(tab = CameraScanTab.BATCH)
+        }
     }
 
     fun currentPdfOptions(password: String = "", embedOcr: Boolean = true): PdfExportOptions = PdfExportOptions(
@@ -507,8 +527,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 if (existing != null) {
                     editDoc(docId) { it.copy(pages = it.pages + pages) }
                 } else {
-                    val title = "Scan " + SimpleDateFormat("dd-MM HH'h'mm", Locale.getDefault()).format(Date())
-                    docs = listOf(ScanDoc(docId, title, System.currentTimeMillis(), pages)) + docs
+                    val title = generateDefaultDocTitle()
+                    docs = listOf(ScanDoc(docId, title, System.currentTimeMillis(), pages, folderId = selectedFolderId)) + docs
                     persist(immediate = true)
                 }
                 selectDoc(docId)
@@ -758,8 +778,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     } else if (existing != null) {
                         editDoc(docId) { it.copy(pages = it.pages + pages) }
                     } else {
-                        val title = "Scan " + SimpleDateFormat("dd-MM HH'h'mm", Locale.getDefault()).format(Date())
-                        docs = listOf(ScanDoc(docId, title, System.currentTimeMillis(), pages)) + docs
+                        val title = generateDefaultDocTitle()
+                        docs = listOf(ScanDoc(docId, title, System.currentTimeMillis(), pages, folderId = selectedFolderId)) + docs
                         persist(immediate = true)
                     }
                     selectDoc(docId)

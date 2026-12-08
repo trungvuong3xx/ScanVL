@@ -108,7 +108,9 @@ import coil.compose.AsyncImage
 import coil.request.ImageRequest
 import com.scanvl.app.R
 import com.scanvl.app.camera.NormPoint
+import com.scanvl.app.data.DocDateOrder
 import com.scanvl.app.data.DocFolder
+import com.scanvl.app.data.DocNameTemplate
 import com.scanvl.app.data.MarkupStroke
 import com.scanvl.app.data.MarkupTool
 import com.scanvl.app.data.PdfExportOptions
@@ -1570,6 +1572,150 @@ fun MergeDocsDialog(
         },
         confirmButton = {
             Button(onClick = { onConfirm(title) }, enabled = title.isNotBlank()) { Text("Ghép ngay") }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("Hủy") }
+        }
+    )
+}
+
+// =====================================================================
+// 7. HỘP THOẠI CÀI ĐẶT MẪU TÊN MẶC ĐỊNH (NGÀY / THÁNG / NĂM / GIỜ / TIỀN TỐ)
+// =====================================================================
+@Composable
+fun DefaultNamingDialog(
+    initial: DocNameTemplate,
+    onDismiss: () -> Unit,
+    onSave: (DocNameTemplate) -> Unit
+) {
+    var prefix by remember { mutableStateOf(initial.prefix) }
+    var includeDay by remember { mutableStateOf(initial.includeDay) }
+    var includeMonth by remember { mutableStateOf(initial.includeMonth) }
+    var includeYear by remember { mutableStateOf(initial.includeYear) }
+    var includeTime by remember { mutableStateOf(initial.includeTime) }
+    var dateOrder by remember { mutableStateOf(initial.dateOrder) }
+    var separator by remember { mutableStateOf(initial.separator) }
+
+    val draft = DocNameTemplate(
+        prefix = prefix,
+        includeDay = includeDay,
+        includeMonth = includeMonth,
+        includeYear = includeYear,
+        includeTime = includeTime,
+        dateOrder = dateOrder,
+        separator = separator
+    )
+    val previewName = remember(draft) { draft.format() }
+    val prefixPresets = remember { listOf("Scan", "Tài liệu", "Hóa đơn", "Hợp đồng", "") }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Mẫu đặt tên mặc định", fontWeight = FontWeight.Bold) },
+        text = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = MaterialTheme.colorScheme.secondaryContainer,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)) {
+                        Text(
+                            "Xem trước tên tài liệu mới:",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.8f)
+                        )
+                        Spacer(Modifier.height(2.dp))
+                        Text(
+                            text = previewName,
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.onSecondaryContainer
+                        )
+                    }
+                }
+
+                OutlinedTextField(
+                    value = prefix,
+                    onValueChange = { prefix = it },
+                    label = { Text("Tiền tố (để trống nếu chỉ dùng ngày/tháng/năm)") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+
+                LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    items(prefixPresets) { p ->
+                        FilterChip(
+                            selected = prefix == p,
+                            onClick = { prefix = p },
+                            label = { Text(if (p.isEmpty()) "Không tiền tố" else p, fontSize = 11.sp) }
+                        )
+                    }
+                }
+
+                Text("Thành phần tự động chèn:", style = MaterialTheme.typography.labelLarge)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    FilterChip(
+                        selected = includeDay,
+                        onClick = { includeDay = !includeDay },
+                        label = { Text("Ngày", fontSize = 12.sp) },
+                        modifier = Modifier.weight(1f)
+                    )
+                    FilterChip(
+                        selected = includeMonth,
+                        onClick = { includeMonth = !includeMonth },
+                        label = { Text("Tháng", fontSize = 12.sp) },
+                        modifier = Modifier.weight(1f)
+                    )
+                    FilterChip(
+                        selected = includeYear,
+                        onClick = { includeYear = !includeYear },
+                        label = { Text("Năm", fontSize = 12.sp) },
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text("Thêm Giờ:Phút (VD: 11h42)", style = MaterialTheme.typography.bodyMedium)
+                    Switch(checked = includeTime, onCheckedChange = { includeTime = it })
+                }
+
+                Text("Thứ tự & Dấu phân cách:", style = MaterialTheme.typography.labelLarge)
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    DocDateOrder.entries.forEach { order ->
+                        FilterChip(
+                            selected = dateOrder == order,
+                            onClick = { dateOrder = order },
+                            label = { Text(order.label, fontSize = 11.sp) }
+                        )
+                    }
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Text("Ngăn cách:", style = MaterialTheme.typography.labelMedium)
+                    listOf("-" to "Gạch (-)", "_" to "Gạch dưới (_)", "." to "Chấm (.)").forEach { (sep, lbl) ->
+                        FilterChip(
+                            selected = separator == sep,
+                            onClick = { separator = sep },
+                            label = { Text(lbl, fontSize = 11.sp) }
+                        )
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            Button(onClick = { onSave(draft) }) {
+                Text("Lưu làm mặc định")
+            }
         },
         dismissButton = {
             TextButton(onClick = onDismiss) { Text("Hủy") }

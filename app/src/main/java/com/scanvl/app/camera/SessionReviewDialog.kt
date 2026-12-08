@@ -41,6 +41,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Refresh
@@ -210,6 +211,14 @@ fun SessionReviewDialog(
                         }
                     },
                     actions = {
+                        TextButton(
+                            onClick = onDismiss,
+                            contentPadding = PaddingValues(horizontal = 8.dp)
+                        ) {
+                            Icon(Icons.Default.Add, contentDescription = null, tint = Color(0xFF00E676), modifier = Modifier.size(17.dp))
+                            Spacer(Modifier.width(2.dp))
+                            Text("Quét tiếp", color = Color(0xFF00E676), fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                        }
                         if (onSendPdf != null) {
                             FilledTonalButton(
                                 onClick = onSendPdf,
@@ -218,16 +227,16 @@ fun SessionReviewDialog(
                                     containerColor = Color(0x3300BFA5),
                                     contentColor = Color(0xFF00BFA5)
                                 ),
-                                contentPadding = PaddingValues(horizontal = 10.dp),
+                                contentPadding = PaddingValues(horizontal = 9.dp),
                                 modifier = Modifier.padding(end = 4.dp)
                             ) {
                                 Icon(
                                     painter = painterResource(R.drawable.ic_pdf),
                                     contentDescription = null,
-                                    modifier = Modifier.size(18.dp)
+                                    modifier = Modifier.size(17.dp)
                                 )
                                 Spacer(Modifier.width(4.dp))
-                                Text("Gửi PDF")
+                                Text("PDF", fontSize = 12.sp)
                             }
                         }
                         Button(
@@ -237,9 +246,9 @@ fun SessionReviewDialog(
                             contentPadding = PaddingValues(horizontal = 12.dp),
                             modifier = Modifier.padding(end = 8.dp)
                         ) {
-                            Icon(Icons.Default.Check, contentDescription = null, tint = Color.White, modifier = Modifier.size(18.dp))
+                            Icon(Icons.Default.Check, contentDescription = null, tint = Color.White, modifier = Modifier.size(17.dp))
                             Spacer(Modifier.width(4.dp))
-                            Text("Xong", color = Color.White, fontWeight = FontWeight.Bold)
+                            Text("Xong", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 12.sp)
                         }
                     },
                     colors = TopAppBarDefaults.topAppBarColors(containerColor = Color(0xFF1E1E1E))
@@ -648,69 +657,83 @@ fun SessionReviewDialog(
                     }
                 }
 
-                // Dải Thumbnail ngang các trang phía dưới
-                if (photos.size > 1) {
-                    LazyRow(
-                        state = stripListState,
-                        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 6.dp),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(74.dp)
-                    ) {
-                        itemsIndexed(photos, key = { _, item -> item.id }) { idx, item ->
-                            val isSelected = idx == currentIndex
-                            val cacheKey = "t_${item.id}_${item.revision}"
-                            val thumbReq = remember(item.file.absolutePath, cacheKey) {
-                                ImageRequest.Builder(context)
-                                    .data(item.file)
-                                    .memoryCacheKey(cacheKey)
-                                    .diskCacheKey(cacheKey)
-                                    .crossfade(false)
-                                    .build()
-                            }
+                // Dải Thumbnail ngang các trang + thẻ "+ Quét tiếp" ở cuối (luôn hiện để nối trang 1 chạm!)
+                LazyRow(
+                    state = stripListState,
+                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 6.dp),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(74.dp)
+                ) {
+                    itemsIndexed(photos, key = { _, item -> item.id }) { idx, item ->
+                        val isSelected = idx == currentIndex
+                        val cacheKey = "t_${item.id}_${item.revision}"
+                        val thumbReq = remember(item.file.absolutePath, cacheKey) {
+                            ImageRequest.Builder(context)
+                                .data(item.file)
+                                .memoryCacheKey(cacheKey)
+                                .diskCacheKey(cacheKey)
+                                .crossfade(false)
+                                .build()
+                        }
 
-                            Card(
-                                shape = RoundedCornerShape(8.dp),
-                                colors = CardDefaults.cardColors(containerColor = Color(0xFF2A2A2A)),
-                                elevation = CardDefaults.cardElevation(defaultElevation = if (isSelected) 6.dp else 1.dp),
+                        Card(
+                            shape = RoundedCornerShape(8.dp),
+                            colors = CardDefaults.cardColors(containerColor = Color(0xFF2A2A2A)),
+                            elevation = CardDefaults.cardElevation(defaultElevation = if (isSelected) 6.dp else 1.dp),
+                            modifier = Modifier
+                                .fillMaxHeight()
+                                .aspectRatio(0.75f)
+                                .clip(RoundedCornerShape(8.dp))
+                                .clickable { scope.launch { pagerState.scrollToPage(idx) } }
+                        ) {
+                            Box(
                                 modifier = Modifier
-                                    .fillMaxHeight()
-                                    .aspectRatio(0.75f)
-                                    .clip(RoundedCornerShape(8.dp))
-                                    .clickable { scope.launch { pagerState.scrollToPage(idx) } }
+                                    .fillMaxSize()
+                                    .border(
+                                        width = if (isSelected) 2.dp else 0.dp,
+                                        color = if (isSelected) Color(0xFF00E676) else Color.Transparent,
+                                        shape = RoundedCornerShape(8.dp)
+                                    )
                             ) {
-                                Box(
+                                AsyncImage(
+                                    model = thumbReq,
+                                    contentDescription = null,
+                                    contentScale = ContentScale.Crop,
                                     modifier = Modifier
                                         .fillMaxSize()
-                                        .border(
-                                            width = if (isSelected) 2.dp else 0.dp,
-                                            color = if (isSelected) Color(0xFF00E676) else Color.Transparent,
-                                            shape = RoundedCornerShape(8.dp)
-                                        )
+                                        .graphicsLayer { rotationZ = item.rotation.toFloat() }
+                                )
+                                Surface(
+                                    shape = CircleShape,
+                                    color = if (isSelected) Color(0xFF00BFA5) else Color.Black.copy(alpha = 0.65f),
+                                    modifier = Modifier
+                                        .padding(4.dp)
+                                        .align(Alignment.TopStart)
+                                        .size(18.dp)
                                 ) {
-                                    AsyncImage(
-                                        model = thumbReq,
-                                        contentDescription = null,
-                                        contentScale = ContentScale.Crop,
-                                        modifier = Modifier
-                                            .fillMaxSize()
-                                            .graphicsLayer { rotationZ = item.rotation.toFloat() }
-                                    )
-                                    Surface(
-                                        shape = CircleShape,
-                                        color = if (isSelected) Color(0xFF00BFA5) else Color.Black.copy(alpha = 0.65f),
-                                        modifier = Modifier
-                                            .padding(4.dp)
-                                            .align(Alignment.TopStart)
-                                            .size(18.dp)
-                                    ) {
-                                        Box(contentAlignment = Alignment.Center) {
-                                            Text("${idx + 1}", color = Color.White, style = MaterialTheme.typography.labelSmall)
-                                        }
+                                    Box(contentAlignment = Alignment.Center) {
+                                        Text("${idx + 1}", color = Color.White, style = MaterialTheme.typography.labelSmall)
                                     }
                                 }
                             }
+                        }
+                    }
+                    item {
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.Center,
+                            modifier = Modifier
+                                .fillMaxHeight()
+                                .aspectRatio(0.78f)
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(Color(0x2800E676))
+                                .border(1.5.dp, Color(0xFF00E676), RoundedCornerShape(8.dp))
+                                .clickable(onClick = onDismiss)
+                        ) {
+                            Icon(Icons.Default.Add, contentDescription = "Quét tiếp", tint = Color(0xFF00E676), modifier = Modifier.size(22.dp))
+                            Text("Quét tiếp", color = Color(0xFF00E676), fontSize = 9.sp, fontWeight = FontWeight.Bold)
                         }
                     }
                 }

@@ -23,6 +23,7 @@ import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.ImageCapture
 import androidx.camera.core.ImageCaptureException
 import androidx.camera.core.Preview
+import androidx.camera.core.SurfaceOrientedMeteringPointFactory
 import androidx.camera.core.TorchState
 import androidx.camera.core.resolutionselector.AspectRatioStrategy
 import androidx.camera.core.resolutionselector.ResolutionSelector
@@ -295,9 +296,16 @@ fun CameraScannerScreen(
     }
 
     // 4. CameraX UseCases + Tái sử dụng DetectionWorkspace (0 Bitmap allocation mỗi frame)
+    // Dùng CAPTURE_MODE_MAXIMIZE_QUALITY + ảnh phân giải cao nhất 4:3 + JPEG 95% để ảnh chụp thực tế luôn sắc nét, khóa nét AF chuẩn!
     val imageCapture = remember {
+        val captureSelector = ResolutionSelector.Builder()
+            .setAspectRatioStrategy(AspectRatioStrategy.RATIO_4_3_FALLBACK_AUTO_STRATEGY)
+            .setResolutionStrategy(ResolutionStrategy.HIGHEST_AVAILABLE_STRATEGY)
+            .build()
         ImageCapture.Builder()
-            .setCaptureMode(ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY)
+            .setCaptureMode(ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY)
+            .setJpegQuality(95)
+            .setResolutionSelector(captureSelector)
             .setFlashMode(ImageCapture.FLASH_MODE_OFF)
             .build()
     }
@@ -469,8 +477,16 @@ fun CameraScannerScreen(
             }
 
             cameraControl = boundCamera
-            // Áp lại chế độ đèn Flash sau khi bind
+            // Áp lại chế độ đèn Flash sau khi bind & kích hoạt khóa nét trung tâm nhẹ ban đầu
             applyFlashMode(flashMode, boundCamera, imageCapture)
+            try {
+                val centerPt = SurfaceOrientedMeteringPointFactory(1f, 1f).createPoint(0.5f, 0.5f)
+                val afAction = FocusMeteringAction.Builder(
+                    centerPt,
+                    FocusMeteringAction.FLAG_AF or FocusMeteringAction.FLAG_AE
+                ).setAutoCancelDuration(3, TimeUnit.SECONDS).build()
+                boundCamera.cameraControl.startFocusAndMetering(afAction)
+            } catch (_: Exception) {}
         } catch (e: Exception) {
             e.printStackTrace()
         }
@@ -938,6 +954,10 @@ fun CameraScannerScreen(
                     photo = quickSendPhoto,
                     onSendPdf = { onFinishAndSend(QuickSendAction.SEND_PDF, quickSendPhoto.id) },
                     onSendImages = { onFinishAndSend(QuickSendAction.SEND_IMAGES, quickSendPhoto.id) },
+                    onContinueScan = {
+                        vm.continueScanningInSession()
+                        showStatusPill("Sẵn sàng quét trang tiếp theo (${capturedPhotos.size} trang đã giữ)")
+                    },
                     onEdit = {
                         val idx = capturedPhotos.indexOfFirst { it.id == quickSendPhoto.id }.coerceAtLeast(0)
                         vm.quickSendPhotoId = null
@@ -1388,6 +1408,7 @@ private fun QuickSendSheet(
     photo: CapturedPhoto,
     onSendPdf: () -> Unit,
     onSendImages: () -> Unit,
+    onContinueScan: () -> Unit,
     onEdit: () -> Unit,
     onRetake: () -> Unit
 ) {
@@ -1499,7 +1520,27 @@ private fun QuickSendSheet(
                 }
             }
 
-            Spacer(Modifier.height(6.dp))
+            Spacer(Modifier.height(10.dp))
+
+            // Nút Quét tiếp nổi bật (cho phép nối thêm trang 2, 3, 4... vào cùng tài liệu ngay lập tức!)
+            OutlinedButton(
+                onClick = onContinueScan,
+                shape = RoundedCornerShape(14.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(44.dp)
+            ) {
+                Icon(
+                    painter = painterResource(R.drawable.ic_add_photo),
+                    contentDescription = null,
+                    tint = Color(0xFF00E676),
+                    modifier = Modifier.size(18.dp)
+                )
+                Spacer(Modifier.width(6.dp))
+                Text("Quét tiếp trang sau", color = Color(0xFF00E676), fontWeight = FontWeight.Bold)
+            }
+
+            Spacer(Modifier.height(4.dp))
 
             Row(
                 modifier = Modifier.fillMaxWidth(),

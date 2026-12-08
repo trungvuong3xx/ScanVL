@@ -895,4 +895,92 @@ class DocumentCropperTest {
         println("[18_book_spine] Expected=0.480, Detected=${String.format("%.3f", ratio)}")
         assertTrue("Phải tìm đúng đường gáy sách quanh 0.48 (±0.025), thực tế $ratio", kotlin.math.abs(ratio - 0.48f) <= 0.025f)
     }
+
+    @Test
+    fun case19_realCameraSoftBlur_radius2UsmAndAdaptiveInkFloor() {
+        val w = 360
+        val h = 480
+        // Mô phỏng ảnh chụp điện thoại trong nhà thực tế: nền giấy hơi xám (185), mực in mờ (95), và bị mềm nét quang học 3×3
+        val raw = IntArray(w * h) { (0xFF shl 24) or (185 shl 16) or (184 shl 8) or 180 }
+        for (line in 0 until 10) {
+            val y = 60 + line * 36
+            drawRect(raw, w, h, 40, y, w - 40, y + 6, (0xFF shl 24) or (95 shl 16) or (95 shl 8) or 98)
+        }
+        // Làm mờ nhẹ kiểu ống kính camera điện thoại (2 lượt 3×3 box blur)
+        fun blur3x3(src: IntArray): IntArray {
+            val dst = src.copyOf()
+            for (y in 1 until h - 1) {
+                for (x in 1 until w - 1) {
+                    var sr = 0; var sg = 0; var sb = 0
+                    for (dy in -1..1) {
+                        for (dx in -1..1) {
+                            val c = src[(y + dy) * w + (x + dx)]
+                            sr += (c shr 16) and 0xFF; sg += (c shr 8) and 0xFF; sb += c and 0xFF
+                        }
+                    }
+                    dst[y * w + x] = (0xFF shl 24) or ((sr / 9) shl 16) or ((sg / 9) shl 8) or (sb / 9)
+                }
+            }
+            return dst
+        }
+        val softCam = blur3x3(blur3x3(raw))
+
+        fun lapStd(arr: IntArray): Double {
+            var sum = 0.0; var sumSq = 0.0; var n = 0
+            for (y in 2 until h - 2) {
+                for (x in 2 until w - 2) {
+                    val l = (arr[y * w + x] shr 16) and 0xFF
+                    val lap = ((arr[(y - 1) * w + x] shr 16) and 0xFF) +
+                        ((arr[(y + 1) * w + x] shr 16) and 0xFF) +
+                        ((arr[y * w + x - 1] shr 16) and 0xFF) +
+                        ((arr[y * w + x + 1] shr 16) and 0xFF) - 4 * l
+                    sum += lap; sumSq += lap.toDouble() * lap; n++
+                }
+            }
+            val mean = sum / n
+            return kotlin.math.sqrt(kotlin.math.max(0.0, sumSq / n - mean * mean))
+        }
+
+        val beforeLap = lapStd(softCam)
+        val docOut = softCam.clone()
+        DocumentEnhancer.enhanceArgbInPlace(docOut, w, h, DocumentFilter.DOCUMENT)
+        val afterDocLap = lapStd(docOut)
+        val docBg = (docOut[440 * w + 180] shr 16) and 0xFF
+        val docInk = (docOut[63 * w + 180] shr 16) and 0xFF
+
+        val lightOut = softCam.clone()
+        DocumentEnhancer.enhanceArgbInPlace(lightOut, w, h, DocumentFilter.LIGHTEN)
+        val afterLightLap = lapStd(lightOut)
+
+        println(String.format("[19_real_soft_cam] beforeLap=%.1f -> DOC lap=%.1f (bg=%d, ink=%d) | LIGHTEN lap=%.1f",
+            beforeLap, afterDocLap, docBg, docInk, afterLightLap))
+        assertTrue("DOCUMENT phải làm sắc nét vượt trội (> 3× trước xử lý), thực tế $beforeLap -> $afterDocLap", afterDocLap > beforeLap * 3.0)
+        assertTrue("DOCUMENT phải kéo đậm nét chữ mờ từ ảnh camera (< 55), thực tế $docInk", docInk < 55)
+        assertTrue("DOCUMENT phải giữ nền trắng sạch (> 248), thực tế $docBg", docBg > 248)
+        assertTrue("LIGHTEN cũng phải tăng độ nét rõ rệt (> 1.8×), thực tế $beforeLap -> $afterLightLap", afterLightLap > beforeLap * 1.8)
+    }
+
+    @Test
+    fun case20_docNameTemplate_formatsDayMonthYearCombinations() {
+        val cal = java.util.Calendar.getInstance().apply {
+            set(2026, java.util.Calendar.DECEMBER, 8, 9, 5, 0)
+        }
+        val ts = cal.timeInMillis
+
+        val dmy = com.scanvl.app.data.DocNameTemplate(prefix = "Scan", includeDay = true, includeMonth = true, includeYear = true)
+        assertEquals("Scan 08-12-2026", dmy.format(ts))
+
+        val monthYearOnly = com.scanvl.app.data.DocNameTemplate(prefix = "HoaDon", includeDay = false, includeMonth = true, includeYear = true)
+        assertEquals("HoaDon 12-2026", monthYearOnly.format(ts))
+
+        val yearOnly = com.scanvl.app.data.DocNameTemplate(prefix = "", includeDay = false, includeMonth = false, includeYear = true)
+        assertEquals("2026", yearOnly.format(ts))
+
+        val ymdTime = com.scanvl.app.data.DocNameTemplate(
+            prefix = "",
+            includeDay = true, includeMonth = true, includeYear = true, includeTime = true,
+            dateOrder = com.scanvl.app.data.DocDateOrder.YMD, separator = "_"
+        )
+        assertEquals("2026_12_08 09h05", ymdTime.format(ts))
+    }
 }
