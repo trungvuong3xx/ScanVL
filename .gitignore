@@ -14,3 +14,5 @@ build/
 .cxx
 local.properties
 *.apk
+
+.kotlin/
