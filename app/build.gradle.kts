@@ -140,6 +140,10 @@ dependencies {
 
     // Kotlin Coroutines
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
+    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-play-services:1.8.1")
+
+    // OCR Offline tiếng Việt/Latin qua Google Play Services (unbundled: 0 file .so 4KB, giữ chuẩn 16KB & APK siêu nhẹ!)
+    implementation("com.google.android.gms:play-services-mlkit-text-recognition:19.0.1")
 
     // Cài sẵn Baseline Profile của Compose khi sideload APK -> mở app & cuộn mượt ngay lần đầu
     implementation("androidx.profileinstaller:profileinstaller:1.4.1")

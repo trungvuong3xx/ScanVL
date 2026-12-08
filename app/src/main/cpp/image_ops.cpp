@@ -289,10 +289,50 @@ void applyEdgeAwareUsmRgba(uint8_t* rgba, int w, int h, int strideBytes, float a
     }
 }
 
+void applyBrightnessContrastRgba(
+    uint8_t* rgba, int width, int height, int strideBytes, int brightness, int contrast
+) {
+    if (brightness == 0 && contrast == 0) return;
+    const float bOff = brightness * 1.45f; // -72..+72
+    const float cFactor = (contrast >= 0)
+        ? (1.0f + contrast * 0.016f)       // 1.0..1.8
+        : (1.0f + contrast * 0.010f);      // 0.5..1.0
+    uint8_t lut[256];
+    for (int v = 0; v < 256; ++v) {
+        float x = (static_cast<float>(v) - 128.0f) * cFactor + 128.0f + bOff;
+        lut[v] = static_cast<uint8_t>(clamp255(static_cast<int>(std::lround(x))));
+    }
+    parallelRows(height, [&](int yStart, int yEnd) {
+        for (int y = yStart; y < yEnd; ++y) {
+            uint8_t* row = rgba + static_cast<size_t>(y) * strideBytes;
+            for (int x = 0; x < width; ++x) {
+                uint8_t* p = row + x * 4;
+                p[0] = lut[p[0]];
+                p[1] = lut[p[1]];
+                p[2] = lut[p[2]];
+            }
+        }
+    });
+}
+
 } // namespace
 
-void enhanceRgbaInPlace(uint8_t* rgba, int width, int height, int strideBytes, int filterMode) {
-    if (!rgba || filterMode == FILTER_ORIGINAL || width <= 4 || height <= 4) return;
+void enhanceRgbaInPlace(
+    uint8_t* rgba, int width, int height, int strideBytes,
+    int filterMode, int brightness, int contrast, int detail
+) {
+    if (!rgba || width <= 4 || height <= 4) return;
+    const int clampedBright = std::max(-50, std::min(50, brightness));
+    const int clampedContrast = std::max(-50, std::min(50, contrast));
+    const int clampedDetail = std::max(0, std::min(100, detail));
+
+    if (filterMode == FILTER_ORIGINAL) {
+        applyBrightnessContrastRgba(rgba, width, height, strideBytes, clampedBright, clampedContrast);
+        if (clampedDetail > 52) {
+            applyEdgeAwareUsmRgba(rgba, width, height, strideBytes, (clampedDetail - 50) * 0.020f, 7);
+        }
+        return;
+    }
 
     // 1. Chroma-Protected Illumination Surface Grid (~160px long edge)
     const int bgMaxDim = 160;
@@ -403,20 +443,30 @@ void enhanceRgbaInPlace(uint8_t* rgba, int width, int height, int strideBytes, i
 
     const float invScaleX = static_cast<float>(bw - 1) / static_cast<float>(std::max(1, width - 1));
     const float invScaleY = static_cast<float>(bh - 1) / static_cast<float>(std::max(1, height - 1));
+    const float detailMul = clampedDetail / 50.0f; // 0.0 .. 2.0 (1.0 at default 50)
 
-    if (filterMode == FILTER_DOCUMENT) {
-        // S-curve LUT: clean white >= 232, crisp dark ink <= 22, vivid midtones
+    if (filterMode == FILTER_DOCUMENT || filterMode == FILTER_SUPER) {
+        const bool isSuper = (filterMode == FILTER_SUPER);
+        const int blackPt = isSuper ? 56 : 28;
+        const int whitePt = isSuper ? 218 : 230;
+        const float darkSlope = isSuper ? 0.24f : 0.36f;
+        const float midT = isSuper ? 0.62f : 0.50f;
+        const float powLow = isSuper ? 1.62f : 1.36f;
+        const float powHigh = isSuper ? 1.35f : 1.38f;
+        const float satBoost = isSuper ? 1.18f : 1.15f;
+        const float normGain = isSuper ? 253.0f : 252.0f;
+
         uint8_t lut[256];
         for (int v = 0; v < 256; ++v) {
-            if (v >= 232) {
+            if (v >= whitePt) {
                 lut[v] = 255;
-            } else if (v <= 22) {
-                lut[v] = static_cast<uint8_t>(std::lround(v * 0.50f));
+            } else if (v <= blackPt) {
+                lut[v] = static_cast<uint8_t>(std::lround(v * darkSlope));
             } else {
-                float t = static_cast<float>(v - 22) / static_cast<float>(232 - 22);
-                float curved = (t < 0.5f)
-                    ? 0.5f * std::pow(2.0f * t, 1.24f)
-                    : 1.0f - 0.5f * std::pow(2.0f * (1.0f - t), 1.30f);
+                float t = static_cast<float>(v - blackPt) / static_cast<float>(whitePt - blackPt);
+                float curved = (t < midT)
+                    ? 0.5f * std::pow(t / midT, powLow)
+                    : 1.0f - 0.5f * std::pow((1.0f - t) / (1.0f - midT), powHigh);
                 lut[v] = static_cast<uint8_t>(clamp255(static_cast<int>(std::lround(curved * 255.0f))));
             }
         }
@@ -447,19 +497,18 @@ void enhanceRgbaInPlace(uint8_t* rgba, int width, int height, int strideBytes, i
                     const float bB = std::max(36.0f, bgB[r0+x0]*w00 + bgB[r0+x1]*w10 + bgB[r1+x0]*w01 + bgB[r1+x1]*w11);
 
                     uint8_t* p = row + x * 4;
-                    int nr = clamp255(static_cast<int>(std::lround((p[0] * 251.0f) / bR)));
-                    int ng = clamp255(static_cast<int>(std::lround((p[1] * 251.0f) / bG)));
-                    int nb = clamp255(static_cast<int>(std::lround((p[2] * 251.0f) / bB)));
+                    int nr = clamp255(static_cast<int>(std::lround((p[0] * normGain) / bR)));
+                    int ng = clamp255(static_cast<int>(std::lround((p[1] * normGain) / bG)));
+                    int nb = clamp255(static_cast<int>(std::lround((p[2] * normGain) / bB)));
 
                     int lr = lut[nr], lg = lut[ng], lb = lut[nb];
-                    // Gentle saturation preservation boost on colored stamps/headers (keeps red stamps & blue bars rich!)
                     int mx = std::max(lr, std::max(lg, lb));
                     int mn = std::min(lr, std::min(lg, lb));
                     if (mx - mn > 22 && mx < 252) {
                         float mean = (lr + lg + lb) * (1.0f / 3.0f);
-                        lr = clamp255(static_cast<int>(std::lround(mean + (lr - mean) * 1.12f)));
-                        lg = clamp255(static_cast<int>(std::lround(mean + (lg - mean) * 1.12f)));
-                        lb = clamp255(static_cast<int>(std::lround(mean + (lb - mean) * 1.12f)));
+                        lr = clamp255(static_cast<int>(std::lround(mean + (lr - mean) * satBoost)));
+                        lg = clamp255(static_cast<int>(std::lround(mean + (lg - mean) * satBoost)));
+                        lb = clamp255(static_cast<int>(std::lround(mean + (lb - mean) * satBoost)));
                     }
                     p[0] = static_cast<uint8_t>(lr);
                     p[1] = static_cast<uint8_t>(lg);
@@ -469,8 +518,56 @@ void enhanceRgbaInPlace(uint8_t* rgba, int width, int height, int strideBytes, i
             }
         });
 
-        // Crisp edge-aware unsharp mask matching CamScanner text sharpness (~70-85 Laplacian std)
-        applyEdgeAwareUsmRgba(rgba, width, height, strideBytes, 0.88f, 8);
+        applyBrightnessContrastRgba(rgba, width, height, strideBytes, clampedBright, clampedContrast);
+        const float baseUsm = isSuper ? 1.65f : 1.28f;
+        const int usmThresh = isSuper ? 5 : 6;
+        const float usmAmt = baseUsm * detailMul;
+        if (usmAmt > 0.05f) {
+            applyEdgeAwareUsmRgba(rgba, width, height, strideBytes, usmAmt, usmThresh);
+        }
+    } else if (filterMode == FILTER_LIGHTEN) {
+        // Gentle illumination normalization (55% blend) — ideal for CCCD/ID cards, passports, colored certificates
+        parallelRows(height, [&](int yStart, int yEnd) {
+            for (int y = yStart; y < yEnd; ++y) {
+                const float fy = y * invScaleY;
+                const int y0 = static_cast<int>(fy);
+                const int y1 = std::min(y0 + 1, bh - 1);
+                const float wy = fy - y0;
+                const int r0 = y0 * bw;
+                const int r1 = y1 * bw;
+                uint8_t* row = rgba + static_cast<size_t>(y) * strideBytes;
+
+                for (int x = 0; x < width; ++x) {
+                    const float fx = x * invScaleX;
+                    const int x0 = static_cast<int>(fx);
+                    const int x1 = std::min(x0 + 1, bw - 1);
+                    const float wx = fx - x0;
+                    const float w00 = (1.0f - wx) * (1.0f - wy), w10 = wx * (1.0f - wy);
+                    const float w01 = (1.0f - wx) * wy, w11 = wx * wy;
+                    const float bR = std::max(48.0f, bgR[r0+x0]*w00 + bgR[r0+x1]*w10 + bgR[r1+x0]*w01 + bgR[r1+x1]*w11);
+                    const float bG = std::max(48.0f, bgG[r0+x0]*w00 + bgG[r0+x1]*w10 + bgG[r1+x0]*w01 + bgG[r1+x1]*w11);
+                    const float bB = std::max(48.0f, bgB[r0+x0]*w00 + bgB[r0+x1]*w10 + bgB[r1+x0]*w01 + bgB[r1+x1]*w11);
+
+                    uint8_t* p = row + x * 4;
+                    float nr = std::min(255.0f, (p[0] * 246.0f) / bR);
+                    float ng = std::min(255.0f, (p[1] * 246.0f) / bG);
+                    float nb = std::min(255.0f, (p[2] * 246.0f) / bB);
+                    // Blend 58% normalized + 42% slightly lifted original to keep photo/ID skin & backgrounds natural
+                    int rr = clamp255(static_cast<int>(std::lround(nr * 0.58f + std::min(255.0f, p[0] * 1.08f + 6.0f) * 0.42f)));
+                    int gg = clamp255(static_cast<int>(std::lround(ng * 0.58f + std::min(255.0f, p[1] * 1.08f + 6.0f) * 0.42f)));
+                    int bb = clamp255(static_cast<int>(std::lround(nb * 0.58f + std::min(255.0f, p[2] * 1.08f + 6.0f) * 0.42f)));
+                    p[0] = static_cast<uint8_t>(rr);
+                    p[1] = static_cast<uint8_t>(gg);
+                    p[2] = static_cast<uint8_t>(bb);
+                    p[3] = 255;
+                }
+            }
+        });
+        applyBrightnessContrastRgba(rgba, width, height, strideBytes, clampedBright, clampedContrast);
+        const float usmAmt = 0.52f * detailMul;
+        if (usmAmt > 0.05f) {
+            applyEdgeAwareUsmRgba(rgba, width, height, strideBytes, usmAmt, 7);
+        }
     } else if (filterMode == FILTER_GRAYSCALE) {
         parallelRows(height, [&](int yStart, int yEnd) {
             for (int y = yStart; y < yEnd; ++y) {
@@ -503,8 +600,18 @@ void enhanceRgbaInPlace(uint8_t* rgba, int width, int height, int strideBytes, i
                 }
             }
         });
-        applyEdgeAwareUsmRgba(rgba, width, height, strideBytes, 0.42f, 8);
+        applyBrightnessContrastRgba(rgba, width, height, strideBytes, clampedBright, clampedContrast);
+        const float grayUsm = 0.65f * detailMul;
+        if (grayUsm > 0.05f) {
+            applyEdgeAwareUsmRgba(rgba, width, height, strideBytes, grayUsm, 7);
+        }
     } else if (filterMode == FILTER_BW) {
+        const float threshShift = -clampedBright * 0.65f; // brighter -> lower threshold (less ink noise)
+        const float bandHalf = std::max(14.0f, 41.0f - clampedContrast * 0.55f);
+        const float mid = std::max(90.0f, std::min(225.0f, 173.0f + threshShift));
+        const float loT = mid - bandHalf;
+        const float hiT = mid + bandHalf;
+
         parallelRows(height, [&](int yStart, int yEnd) {
             for (int y = yStart; y < yEnd; ++y) {
                 const float fy = y * invScaleY;
@@ -531,12 +638,12 @@ void enhanceRgbaInPlace(uint8_t* rgba, int width, int height, int strideBytes, i
                     float lum = 0.299f * p[0] + 0.587f * p[1] + 0.114f * p[2];
                     float norm = std::min(255.0f, std::max(0.0f, lum * 255.0f / bgY));
                     int out;
-                    if (norm >= 214.0f) out = 255;
-                    else if (norm <= 132.0f) out = std::min(28, std::max(0, static_cast<int>(std::lround(norm * 0.16f))));
+                    if (norm >= hiT) out = 255;
+                    else if (norm <= loT) out = std::min(20, std::max(0, static_cast<int>(std::lround(norm * 0.12f))));
                     else {
-                        float t = (norm - 132.0f) / (214.0f - 132.0f);
+                        float t = (norm - loT) / std::max(1.0f, hiT - loT);
                         float smooth = t * t * (3.0f - 2.0f * t);
-                        out = clamp255(static_cast<int>(std::lround(20.0f + smooth * 235.0f)));
+                        out = clamp255(static_cast<int>(std::lround(14.0f + smooth * 241.0f)));
                     }
                     uint8_t bv = static_cast<uint8_t>(out);
                     p[0] = bv; p[1] = bv; p[2] = bv; p[3] = 255;
@@ -544,6 +651,130 @@ void enhanceRgbaInPlace(uint8_t* rgba, int width, int height, int strideBytes, i
             }
         });
     }
+}
+
+void inpaintMaskRgba(
+    uint8_t* rgba, int width, int height, int strideBytes,
+    const uint8_t* mask, int maskW, int maskH
+) {
+    if (!rgba || !mask || width < 8 || height < 8 || maskW < 4 || maskH < 4) return;
+
+    // 1. Find bounding box of masked pixels in mask coordinates
+    int mMinX = maskW, mMinY = maskH, mMaxX = -1, mMaxY = -1;
+    for (int y = 0; y < maskH; ++y) {
+        const uint8_t* mRow = mask + y * maskW;
+        for (int x = 0; x < maskW; ++x) {
+            if (mRow[x] != 0) {
+                if (x < mMinX) mMinX = x;
+                if (x > mMaxX) mMaxX = x;
+                if (y < mMinY) mMinY = y;
+                if (y > mMaxY) mMaxY = y;
+            }
+        }
+    }
+    if (mMaxX < mMinX || mMaxY < mMinY) return;
+
+    // Expand ROI by 24px context border on each side for clean background estimation
+    const float sxToImg = static_cast<float>(width) / static_cast<float>(maskW);
+    const float syToImg = static_cast<float>(height) / static_cast<float>(maskH);
+    const int pad = std::max(24, std::min(width, height) / 24);
+    const int rx0 = std::max(0, static_cast<int>(std::floor(mMinX * sxToImg)) - pad);
+    const int ry0 = std::max(0, static_cast<int>(std::floor(mMinY * syToImg)) - pad);
+    const int rx1 = std::min(width - 1, static_cast<int>(std::ceil((mMaxX + 1) * sxToImg)) + pad);
+    const int ry1 = std::min(height - 1, static_cast<int>(std::ceil((mMaxY + 1) * syToImg)) + pad);
+    const int roiW = rx1 - rx0 + 1;
+    const int roiH = ry1 - ry0 + 1;
+    if (roiW < 4 || roiH < 4) return;
+
+    // Work on an efficient bounded grid <= 512px for instant push-pull inpainting (< 20ms)
+    const float workScale = std::min(1.0f, 512.0f / static_cast<float>(std::max(roiW, roiH)));
+    const int ww = std::max(8, static_cast<int>(std::lround(roiW * workScale)));
+    const int wh = std::max(8, static_cast<int>(std::lround(roiH * workScale)));
+    const int wn = ww * wh;
+
+    std::vector<float> rBuf(wn), gBuf(wn), bBuf(wn);
+    std::vector<uint8_t> valid(wn, 1);
+
+    for (int wy = 0; wy < wh; ++wy) {
+        const int iy = ry0 + (wy * roiH) / wh;
+        const int my = std::min(maskH - 1, (iy * maskH) / height);
+        const uint8_t* imgRow = rgba + static_cast<size_t>(iy) * strideBytes;
+        const uint8_t* mRow = mask + my * maskW;
+        for (int wx = 0; wx < ww; ++wx) {
+            const int ix = rx0 + (wx * roiW) / ww;
+            const int mx = std::min(maskW - 1, (ix * maskW) / width);
+            const int idx = wy * ww + wx;
+            const uint8_t* p = imgRow + ix * 4;
+            rBuf[idx] = static_cast<float>(p[0]);
+            gBuf[idx] = static_cast<float>(p[1]);
+            bBuf[idx] = static_cast<float>(p[2]);
+            // Mark erased stroke pixels (and 1px dilation) as invalid holes to fill
+            if (mRow[mx] != 0) valid[idx] = 0;
+        }
+    }
+
+    // Dilate mask by 1 cell to avoid dark halo bleed from erased stroke edges
+    std::vector<uint8_t> validDil = valid;
+    for (int y = 1; y < wh - 1; ++y) {
+        for (int x = 1; x < ww - 1; ++x) {
+            const int i = y * ww + x;
+            if (!valid[i - 1] || !valid[i + 1] || !valid[i - ww] || !valid[i + ww]) {
+                validDil[i] = 0;
+            }
+        }
+    }
+
+    // Multi-Scale Push-Pull Pyramid Inpainting fills every masked pixel smoothly from surrounding paper!
+    pushPullInpaint(rBuf.data(), gBuf.data(), bBuf.data(), validDil.data(), ww, wh);
+    std::vector<float> tmp(wn);
+    boxBlurSeparable(rBuf.data(), tmp.data(), ww, wh, 1);
+    boxBlurSeparable(gBuf.data(), tmp.data(), ww, wh, 1);
+    boxBlurSeparable(bBuf.data(), tmp.data(), ww, wh, 1);
+
+    // Composite reconstructed fill smoothly back onto original RGBA pixels where mask != 0
+    const float invRoiX = static_cast<float>(ww - 1) / static_cast<float>(std::max(1, roiW - 1));
+    const float invRoiY = static_cast<float>(wh - 1) / static_cast<float>(std::max(1, roiH - 1));
+
+    parallelRows(roiH, [&](int dyStart, int dyEnd) {
+        for (int dy = dyStart; dy < dyEnd; ++dy) {
+            const int iy = ry0 + dy;
+            const int my = std::min(maskH - 1, (iy * maskH) / height);
+            const uint8_t* mRow = mask + my * maskW;
+            uint8_t* imgRow = rgba + static_cast<size_t>(iy) * strideBytes;
+
+            const float fy = dy * invRoiY;
+            const int y0 = static_cast<int>(fy);
+            const int y1 = std::min(y0 + 1, wh - 1);
+            const float ty = fy - y0;
+
+            for (int dx = 0; dx < roiW; ++dx) {
+                const int ix = rx0 + dx;
+                const int mx = std::min(maskW - 1, (ix * maskW) / width);
+                const uint8_t mv = mRow[mx];
+                if (mv == 0) continue;
+
+                const float fx = dx * invRoiX;
+                const int x0 = static_cast<int>(fx);
+                const int x1 = std::min(x0 + 1, ww - 1);
+                const float tx = fx - x0;
+                const float w00 = (1.0f - tx) * (1.0f - ty), w10 = tx * (1.0f - ty);
+                const float w01 = (1.0f - tx) * ty, w11 = tx * ty;
+
+                const int i00 = y0 * ww + x0, i10 = y0 * ww + x1;
+                const int i01 = y1 * ww + x0, i11 = y1 * ww + x1;
+                const float fr = rBuf[i00]*w00 + rBuf[i10]*w10 + rBuf[i01]*w01 + rBuf[i11]*w11;
+                const float fg = gBuf[i00]*w00 + gBuf[i10]*w10 + gBuf[i01]*w01 + gBuf[i11]*w11;
+                const float fb = bBuf[i00]*w00 + bBuf[i10]*w10 + bBuf[i01]*w01 + bBuf[i11]*w11;
+
+                // Soft feather alpha if mask stores 1..255 (255 = full replace)
+                const float alpha = (mv >= 250) ? 1.0f : (static_cast<float>(mv) / 255.0f);
+                uint8_t* p = imgRow + ix * 4;
+                p[0] = static_cast<uint8_t>(clamp255(static_cast<int>(std::lround(p[0] * (1.0f - alpha) + fr * alpha))));
+                p[1] = static_cast<uint8_t>(clamp255(static_cast<int>(std::lround(p[1] * (1.0f - alpha) + fg * alpha))));
+                p[2] = static_cast<uint8_t>(clamp255(static_cast<int>(std::lround(p[2] * (1.0f - alpha) + fb * alpha))));
+            }
+        }
+    });
 }
 
 void warpPerspectiveRgba(

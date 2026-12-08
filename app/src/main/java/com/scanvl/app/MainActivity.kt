@@ -52,8 +52,12 @@ class MainActivity : ComponentActivity() {
             MaterialTheme(colorScheme = colors) {
                 ScanVLApp(
                     vm = vm,
-                    onSendPdf = { docId -> vm.exportPdf(docId) { file -> shareFiles(listOf(file), "application/pdf") } },
-                    onSendImages = { docId -> vm.exportImages(docId) { files -> shareFiles(files, "image/jpeg") } }
+                    onSendPdf = { docId, pdfOptions ->
+                        vm.exportPdf(docId, pdfOptions) { file -> shareFiles(listOf(file), "application/pdf") }
+                    },
+                    onSendImages = { docId -> vm.exportImages(docId) { files -> shareFiles(files, "image/jpeg") } },
+                    onSendLongImage = { docId -> vm.exportLongImage(docId) { file -> shareFiles(listOf(file), "image/jpeg") } },
+                    onShareText = { text -> sharePlainText(text) }
                 )
             }
         }
@@ -89,6 +93,19 @@ class MainActivity : ComponentActivity() {
             startActivity(Intent.createChooser(intent, null))
         } catch (e: Exception) {
             Toast.makeText(this, "Không gửi được: ${e.localizedMessage}", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun sharePlainText(text: String) {
+        if (text.isBlank()) return
+        try {
+            val intent = Intent(Intent.ACTION_SEND).apply {
+                type = "text/plain"
+                putExtra(Intent.EXTRA_TEXT, text)
+            }
+            startActivity(Intent.createChooser(intent, "Chia sẻ văn bản OCR"))
+        } catch (e: Exception) {
+            Toast.makeText(this, "Không chia sẻ được: ${e.localizedMessage}", Toast.LENGTH_SHORT).show()
         }
     }
 }

@@ -804,4 +804,95 @@ class DocumentCropperTest {
         val res = DocumentBoundaryDetector.detectFromYuvGrid(y, uv, uv, sw, sh, 480, 640)
         assertFalse("Dải sáng hẹp (aspect < 0.28) giống kệ sách phải bị loại bỏ", res.isDetected)
     }
+
+    @Test
+    fun case16_sixPresetsAndSliders_superAndDocumentHighSharpness() {
+        val w = 480
+        val h = 640
+        // Nền giấy hơi tối (205) + chữ xám mờ (105) + băng xanh đậm (30, 80, 175)
+        fun makeBase(): IntArray {
+            val a = IntArray(w * h) { (0xFF shl 24) or (205 shl 16) or (203 shl 8) or 198 }
+            drawRect(a, w, h, 30, 30, w - 30, 120, (0xFF shl 24) or (30 shl 16) or (80 shl 8) or 175)
+            for (line in 0 until 12) {
+                val y = 160 + line * 36
+                drawRect(a, w, h, 45, y, w - 45, y + 8, (0xFF shl 24) or (105 shl 16) or (105 shl 8) or 108)
+            }
+            return a
+        }
+
+        // 1. LIGHTEN: nền sáng hơn gốc nhưng dịu tự nhiên (không trắng gắt hoàn toàn 255)
+        val lighten = makeBase()
+        DocumentEnhancer.enhanceArgbInPlace(lighten, w, h, DocumentFilter.LIGHTEN)
+        val lightBg = (lighten[600 * w + 240] shr 16) and 0xFF
+        assertTrue("LIGHTEN phải làm sáng nền giấy (> 218), thực tế $lightBg", lightBg > 218)
+
+        // 2. SUPER: biến nét chữ mờ 105 thành chữ đen đậm rõ rệt (< 80) & nền trắng (> 245)
+        val superArr = makeBase()
+        val docArr = makeBase()
+        DocumentEnhancer.enhanceArgbInPlace(superArr, w, h, DocumentFilter.SUPER)
+        DocumentEnhancer.enhanceArgbInPlace(docArr, w, h, DocumentFilter.DOCUMENT)
+        val superBg = (superArr[600 * w + 240] shr 16) and 0xFF
+        val superInk = (superArr[164 * w + 200] shr 16) and 0xFF
+        val docInk = (docArr[164 * w + 200] shr 16) and 0xFF
+        println("[16_six_presets] LIGHTEN bg=$lightBg, DOC ink=$docInk, SUPER bg=$superBg ink=$superInk")
+        assertTrue("SUPER phải làm nền trắng sạch (> 245), thực tế $superBg", superBg > 245)
+        assertTrue("SUPER phải kéo sâu nét chữ mờ (< 80) và đậm hơn DOCUMENT ($docInk), thực tế $superInk", superInk < 80 && superInk < docInk - 25)
+
+        // 3. Slider Brightness (+35) phải làm ảnh gốc sáng hơn rõ rệt so với (-35)
+        val bright = makeBase()
+        val dark = makeBase()
+        DocumentEnhancer.enhanceArgbInPlace(bright, w, h, DocumentFilter.ORIGINAL, brightness = 35, contrast = 0, detail = 50)
+        DocumentEnhancer.enhanceArgbInPlace(dark, w, h, DocumentFilter.ORIGINAL, brightness = -35, contrast = 0, detail = 50)
+        val bL = (bright[600 * w + 240] shr 16) and 0xFF
+        val dL = (dark[600 * w + 240] shr 16) and 0xFF
+        assertTrue("Slider Brightness +35 ($bL) phải sáng hơn -35 ($dL) ít nhất 50 đơn vị", bL - dL >= 50)
+    }
+
+    @Test
+    fun case17_smartEraseInpainting_removesDarkBlemishCleanly() {
+        val w = 320
+        val h = 320
+        // Nền giấy kem sáng (238, 234, 224) có một vết bẩn/ngón tay tối (40, 35, 32) kích thước 44×44 ở giữa
+        val paper = (0xFF shl 24) or (238 shl 16) or (234 shl 8) or 224
+        val blemish = (0xFF shl 24) or (40 shl 16) or (35 shl 8) or 32
+        val argb = IntArray(w * h) { paper }
+        val mask = ByteArray(w * h)
+        for (y in 138..182) {
+            for (x in 138..182) {
+                argb[y * w + x] = blemish
+                mask[y * w + x] = 0xFF.toByte()
+            }
+        }
+        DocumentEnhancer.inpaintMaskArgb(argb, w, h, mask, w, h)
+        // Kiểm tra tâm vết bẩn sau Smart Erase Push-Pull Inpainting phải được lấp màu giấy sạch (> 215)
+        val center = argb[160 * w + 160]
+        val cr = (center shr 16) and 0xFF
+        val cg = (center shr 8) and 0xFF
+        val cb = center and 0xFF
+        println("[17_smart_erase] Center after Push-Pull Inpaint RGB=($cr,$cg,$cb)")
+        assertTrue("Tâm vùng tẩy phải được lấp màu giấy sạch (> 215), thực tế RGB=($cr,$cg,$cb)", cr > 215 && cg > 210 && cb > 200)
+    }
+
+    @Test
+    fun case18_bookPageSplitter_findsSpineValleyAccurately() {
+        val w = 360
+        val h = 240
+        val paper = (0xFF shl 24) or (242 shl 16) or (240 shl 8) or 236
+        val argb = IntArray(w * h) { paper }
+        // Tạo rãnh bóng gáy sách tối dọc tại x = 0.48 * w (~173px)
+        val spineCenter = (w * 0.48f).roundToInt()
+        for (y in 0 until h) {
+            for (x in 0 until w) {
+                val dist = kotlin.math.abs(x - spineCenter)
+                if (dist < 14) {
+                    val darken = 0.38f + (dist / 14f) * 0.62f
+                    val v = (240f * darken).roundToInt().coerceIn(0, 255)
+                    argb[y * w + x] = (0xFF shl 24) or (v shl 16) or (v shl 8) or v
+                }
+            }
+        }
+        val ratio = BookPageSplitter.findSpineSplitRatioArgb(argb, w, h, splitHorizontally = false)
+        println("[18_book_spine] Expected=0.480, Detected=${String.format("%.3f", ratio)}")
+        assertTrue("Phải tìm đúng đường gáy sách quanh 0.48 (±0.025), thực tế $ratio", kotlin.math.abs(ratio - 0.48f) <= 0.025f)
+    }
 }

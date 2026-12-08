@@ -1,16 +1,21 @@
 package com.scanvl.app.data
 
+import android.content.ContentValues
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Matrix
 import android.net.Uri
+import android.os.Build
+import android.os.Environment
 import android.os.SystemClock
+import android.provider.MediaStore
 import androidx.core.util.AtomicFile
 import com.scanvl.app.camera.DocumentCornersNorm
 import com.scanvl.app.camera.NormPoint
 import com.scanvl.app.pdf.FastPdfWriter
 import com.scanvl.app.pdf.JpegInfo
+import com.scanvl.app.pdf.LongImageExporter
 import com.scanvl.app.util.PerfMetrics
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -24,20 +29,24 @@ import java.io.FileOutputStream
 import java.util.UUID
 
 /**
- * Lưu trữ tài liệu 100% offline trong bộ nhớ riêng của app (Scoped Storage, không cần quyền bộ nhớ):
+ * Lưu trữ tài liệu 100% offline trong bộ nhớ riêng của app (Scoped Storage, 0 quyền bộ nhớ):
  *   files/docs/<docId>/<pageId>.jpg       ảnh thành phẩm từng trang
- *   files/docs/<docId>/raw_<pageId>.jpg   bản gốc (≤ 2560px) cho phép chỉnh lại 4 góc / đổi bộ lọc sau khi lưu
- *   files/docs_index.json                 danh sách tài liệu (ghi nguyên tử, không hỏng khi tắt đột ngột)
- *   cache/scan_session/                   ảnh tạm trong phiên camera & import
- *   cache/share/<thời gian>/              file PDF / ảnh tạm để gửi
+ *   files/docs/<docId>/raw_<pageId>.jpg   bản gốc không phá hủy (≤ 2560px)
+ *   files/signatures/<sigId>.png          thư viện chữ ký điện tử nền trong suốt
+ *   files/docs_index.json                 danh sách tài liệu + metadata + OCR + overlay (ghi nguyên tử)
+ *   files/folders.json                    danh sách thư mục người dùng tự tạo
+ *   cache/scan_session/                   ảnh tạm phiên camera & import
+ *   cache/share/<thời gian>/              file PDF / ảnh rời / ảnh dài tạm để gửi
  */
 class DocumentStore(context: Context) {
 
     private val appContext = context.applicationContext
     private val docsRoot = File(appContext.filesDir, "docs")
+    private val signaturesRoot = File(appContext.filesDir, "signatures")
     private val shareRoot = File(appContext.cacheDir, "share")
     private val sessionRoot = File(appContext.cacheDir, SESSION_CACHE_DIR)
     private val indexFile = AtomicFile(File(appContext.filesDir, "docs_index.json"))
+    private val foldersFile = AtomicFile(File(appContext.filesDir, "folders.json"))
     private val prefs = appContext.getSharedPreferences("scanvl_prefs", Context.MODE_PRIVATE)
 
     @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
@@ -46,6 +55,10 @@ class DocumentStore(context: Context) {
     )
 
     fun pageFile(docId: String, page: ScanPage): File = File(File(docsRoot, docId), page.fileName)
+
+    fun docDir(docId: String): File = File(docsRoot, docId).apply { if (!exists()) mkdirs() }
+
+    fun signaturesDir(): File = signaturesRoot.apply { if (!exists()) mkdirs() }
 
     fun rawPageFile(docId: String, page: ScanPage): File {
         val rawName = page.rawFileName
@@ -84,6 +97,10 @@ class DocumentStore(context: Context) {
         get() = prefs.getBoolean(KEY_SHOW_LEVEL, true)
         set(value) = prefs.edit().putBoolean(KEY_SHOW_LEVEL, value).apply()
 
+    var showCameraGrid: Boolean
+        get() = prefs.getBoolean(KEY_CAMERA_GRID, false)
+        set(value) = prefs.edit().putBoolean(KEY_CAMERA_GRID, value).apply()
+
     var isAutoRotateEnabled: Boolean
         get() = prefs.getBoolean(KEY_AUTO_ROTATE, true)
         set(value) = prefs.edit().putBoolean(KEY_AUTO_ROTATE, value).apply()
@@ -104,12 +121,92 @@ class DocumentStore(context: Context) {
         } ?: PdfPageSize.A4
         set(value) = prefs.edit().putString(KEY_PDF_PAGE_SIZE, value.name).apply()
 
+    var pdfOrientation: PdfOrientation
+        get() = prefs.getString(KEY_PDF_ORIENTATION, null)?.let { name ->
+            PdfOrientation.entries.firstOrNull { it.name == name }
+        } ?: PdfOrientation.AUTO
+        set(value) = prefs.edit().putString(KEY_PDF_ORIENTATION, value.name).apply()
+
     var pdfAddMargin: Boolean
         get() = prefs.getBoolean(KEY_PDF_MARGIN, false)
         set(value) = prefs.edit().putBoolean(KEY_PDF_MARGIN, value).apply()
 
+    var pdfShowPageNumbers: Boolean
+        get() = prefs.getBoolean(KEY_PDF_PAGE_NUMS, false)
+        set(value) = prefs.edit().putBoolean(KEY_PDF_PAGE_NUMS, value).apply()
+
     // ---------------------------------------------------------------------
-    // Index (JSON thuần, tương thích ngược 100% với bản cũ)
+    // Thư mục (Folders)
+    // ---------------------------------------------------------------------
+    suspend fun loadFolders(): List<DocFolder> = withContext(Dispatchers.IO) {
+        try {
+            if (!foldersFile.baseFile.exists()) return@withContext emptyList()
+            val arr = JSONArray(String(foldersFile.readFully(), Charsets.UTF_8))
+            List(arr.length()) { i ->
+                val o = arr.getJSONObject(i)
+                DocFolder(
+                    id = o.getString("id"),
+                    name = o.getString("name"),
+                    createdAt = o.optLong("createdAt", System.currentTimeMillis())
+                )
+            }
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
+    @Synchronized
+    fun saveFolders(folders: List<DocFolder>) {
+        val arr = JSONArray()
+        folders.forEach { f ->
+            arr.put(JSONObject().put("id", f.id).put("name", f.name).put("createdAt", f.createdAt))
+        }
+        val stream = foldersFile.startWrite()
+        try {
+            stream.write(arr.toString().toByteArray(Charsets.UTF_8))
+            foldersFile.finishWrite(stream)
+        } catch (e: Exception) {
+            foldersFile.failWrite(stream)
+            e.printStackTrace()
+        }
+    }
+
+    // ---------------------------------------------------------------------
+    // Thư viện Chữ ký điện tử (PNG trong suốt)
+    // ---------------------------------------------------------------------
+    suspend fun loadSignatures(): List<SavedSignature> = withContext(Dispatchers.IO) {
+        val dir = signaturesDir()
+        dir.listFiles { f -> f.isFile && f.name.endsWith(".png") }
+            ?.sortedByDescending { it.lastModified() }
+            ?.map { f ->
+                SavedSignature(
+                    id = f.nameWithoutExtension,
+                    fileName = f.name,
+                    createdAt = f.lastModified()
+                )
+            } ?: emptyList()
+    }
+
+    suspend fun saveSignatureBitmap(bitmap: Bitmap): SavedSignature? = withContext(Dispatchers.IO) {
+        try {
+            val id = "sig_${System.currentTimeMillis()}_${UUID.randomUUID().toString().take(4)}"
+            val dest = File(signaturesDir(), "$id.png")
+            FileOutputStream(dest).buffered(32 * 1024).use { os ->
+                bitmap.compress(Bitmap.CompressFormat.PNG, 100, os)
+            }
+            SavedSignature(id = id, fileName = dest.name, createdAt = dest.lastModified())
+        } catch (e: Exception) {
+            e.printStackTrace()
+            null
+        }
+    }
+
+    suspend fun deleteSignature(fileName: String) = withContext(Dispatchers.IO) {
+        File(signaturesDir(), fileName).takeIf { it.exists() }?.delete()
+    }
+
+    // ---------------------------------------------------------------------
+    // Index Tài liệu (JSON thuần, tương thích ngược 100%)
     // ---------------------------------------------------------------------
     suspend fun load(): List<ScanDoc> = withContext(Dispatchers.IO) {
         try {
@@ -127,30 +224,9 @@ class DocumentStore(context: Context) {
                         id = o.getString("id"),
                         title = o.getString("title"),
                         createdAt = o.getLong("createdAt"),
-                        pages = List(pagesJson.length()) { j ->
-                            val p = pagesJson.getJSONObject(j)
-                            val cArr = p.optJSONArray("corners")
-                            val corners = if (cArr != null && cArr.length() == 8) {
-                                DocumentCornersNorm(
-                                    topLeft = NormPoint(cArr.getDouble(0).toFloat(), cArr.getDouble(1).toFloat()),
-                                    topRight = NormPoint(cArr.getDouble(2).toFloat(), cArr.getDouble(3).toFloat()),
-                                    bottomRight = NormPoint(cArr.getDouble(4).toFloat(), cArr.getDouble(5).toFloat()),
-                                    bottomLeft = NormPoint(cArr.getDouble(6).toFloat(), cArr.getDouble(7).toFloat()),
-                                    isDetected = true,
-                                    confidence = 1f
-                                )
-                            } else null
-                            ScanPage(
-                                id = p.getString("id"),
-                                fileName = p.getString("file"),
-                                rotation = p.optInt("rot", 0),
-                                rawFileName = p.optString("raw", "").takeIf { it.isNotBlank() },
-                                filter = DocumentFilter.fromStoredName(p.optString("filter", "")),
-                                corners = corners,
-                                dewarpCurved = p.optBoolean("curved", false)
-                            )
-                        },
-                        deletedAt = deletedAt
+                        pages = List(pagesJson.length()) { j -> parsePage(pagesJson.getJSONObject(j)) },
+                        deletedAt = deletedAt,
+                        folderId = o.optString("folderId", "").takeIf { it.isNotBlank() }
                     )
                 )
             }
@@ -159,6 +235,109 @@ class DocumentStore(context: Context) {
             e.printStackTrace()
             emptyList()
         }
+    }
+
+    private fun parsePage(p: JSONObject): ScanPage {
+        val cArr = p.optJSONArray("corners")
+        val corners = if (cArr != null && cArr.length() == 8) {
+            DocumentCornersNorm(
+                topLeft = NormPoint(cArr.getDouble(0).toFloat(), cArr.getDouble(1).toFloat()),
+                topRight = NormPoint(cArr.getDouble(2).toFloat(), cArr.getDouble(3).toFloat()),
+                bottomRight = NormPoint(cArr.getDouble(4).toFloat(), cArr.getDouble(5).toFloat()),
+                bottomLeft = NormPoint(cArr.getDouble(6).toFloat(), cArr.getDouble(7).toFloat()),
+                isDetected = true,
+                confidence = 1f
+            )
+        } else null
+
+        val adjObj = p.optJSONObject("adj")
+        val adjustments = if (adjObj != null) {
+            ImageAdjustments(
+                brightness = adjObj.optInt("b", 0),
+                contrast = adjObj.optInt("c", 0),
+                detail = adjObj.optInt("d", 50)
+            )
+        } else ImageAdjustments()
+
+        val wmObj = p.optJSONObject("wm")
+        val watermark = if (wmObj != null) {
+            val txt = wmObj.optString("t", "")
+            if (txt.isNotBlank()) {
+                WatermarkSpec(
+                    text = txt,
+                    colorArgb = wmObj.optInt("c", 0xFF6B7280.toInt()),
+                    alpha = wmObj.optDouble("a", 0.24).toFloat(),
+                    tiled = wmObj.optBoolean("tile", true)
+                )
+            } else null
+        } else null
+
+        val sigArr = p.optJSONArray("sigs")
+        val signatures = if (sigArr != null) {
+            List(sigArr.length()) { k ->
+                val s = sigArr.getJSONObject(k)
+                SignaturePlacement(
+                    id = s.optString("id", UUID.randomUUID().toString()),
+                    signatureFileName = s.getString("f"),
+                    cxNorm = s.optDouble("cx", 0.72).toFloat(),
+                    cyNorm = s.optDouble("cy", 0.82).toFloat(),
+                    widthNorm = s.optDouble("w", 0.28).toFloat(),
+                    rotationDeg = s.optDouble("r", 0.0).toFloat()
+                )
+            }
+        } else emptyList()
+
+        val mkArr = p.optJSONArray("markups")
+        val markups = if (mkArr != null) {
+            List(mkArr.length()) { k ->
+                val m = mkArr.getJSONObject(k)
+                val tool = MarkupTool.entries.firstOrNull { it.name == m.optString("t", "") } ?: MarkupTool.PEN
+                val ptsArr = m.optJSONArray("pts")
+                val pts = if (ptsArr != null) {
+                    List(ptsArr.length() / 2) { pi ->
+                        NormPoint(ptsArr.getDouble(pi * 2).toFloat(), ptsArr.getDouble(pi * 2 + 1).toFloat())
+                    }
+                } else emptyList()
+                MarkupStroke(
+                    id = m.optString("id", UUID.randomUUID().toString()),
+                    tool = tool,
+                    colorArgb = m.optInt("c", 0xFFFFEB3B.toInt()),
+                    widthNorm = m.optDouble("w", 0.03).toFloat(),
+                    points = pts
+                )
+            }
+        } else emptyList()
+
+        val ocrArr = p.optJSONArray("ocrLines")
+        val ocrLines = if (ocrArr != null) {
+            List(ocrArr.length()) { k ->
+                val o = ocrArr.getJSONObject(k)
+                OcrLineBox(
+                    text = o.optString("t", ""),
+                    left = o.optDouble("l", 0.0).toFloat(),
+                    top = o.optDouble("y0", 0.0).toFloat(),
+                    right = o.optDouble("r", 1.0).toFloat(),
+                    bottom = o.optDouble("y1", 1.0).toFloat()
+                )
+            }
+        } else emptyList()
+
+        return ScanPage(
+            id = p.getString("id"),
+            fileName = p.getString("file"),
+            rotation = p.optInt("rot", 0),
+            rawFileName = p.optString("raw", "").takeIf { it.isNotBlank() },
+            filter = DocumentFilter.fromStoredName(p.optString("filter", "")),
+            corners = corners,
+            dewarpCurved = p.optBoolean("curved", false),
+            adjustments = adjustments,
+            watermark = watermark,
+            signatures = signatures,
+            markups = markups,
+            ocrText = p.optString("ocrText", "").takeIf { it.isNotBlank() },
+            ocrLines = ocrLines,
+            note = p.optString("note", "").takeIf { it.isNotBlank() }
+        )
     }
 
     @Synchronized
@@ -184,6 +363,74 @@ class DocumentStore(context: Context) {
                             .put(c.bottomLeft.x.toDouble()).put(c.bottomLeft.y.toDouble())
                     )
                 }
+                if (!p.adjustments.isDefault) {
+                    pj.put(
+                        "adj",
+                        JSONObject()
+                            .put("b", p.adjustments.brightness)
+                            .put("c", p.adjustments.contrast)
+                            .put("d", p.adjustments.detail)
+                    )
+                }
+                p.watermark?.takeIf { it.text.isNotBlank() }?.let { wm ->
+                    pj.put(
+                        "wm",
+                        JSONObject()
+                            .put("t", wm.text)
+                            .put("c", wm.colorArgb)
+                            .put("a", wm.alpha.toDouble())
+                            .put("tile", wm.tiled)
+                    )
+                }
+                if (p.signatures.isNotEmpty()) {
+                    val sArr = JSONArray()
+                    p.signatures.forEach { s ->
+                        sArr.put(
+                            JSONObject()
+                                .put("id", s.id)
+                                .put("f", s.signatureFileName)
+                                .put("cx", s.cxNorm.toDouble())
+                                .put("cy", s.cyNorm.toDouble())
+                                .put("w", s.widthNorm.toDouble())
+                                .put("r", s.rotationDeg.toDouble())
+                        )
+                    }
+                    pj.put("sigs", sArr)
+                }
+                if (p.markups.isNotEmpty()) {
+                    val mArr = JSONArray()
+                    p.markups.forEach { m ->
+                        val ptsArr = JSONArray()
+                        m.points.forEach { pt ->
+                            ptsArr.put(pt.x.toDouble()).put(pt.y.toDouble())
+                        }
+                        mArr.put(
+                            JSONObject()
+                                .put("id", m.id)
+                                .put("t", m.tool.name)
+                                .put("c", m.colorArgb)
+                                .put("w", m.widthNorm.toDouble())
+                                .put("pts", ptsArr)
+                        )
+                    }
+                    pj.put("markups", mArr)
+                }
+                if (!p.ocrText.isNullOrBlank()) pj.put("ocrText", p.ocrText)
+                if (p.ocrLines.isNotEmpty()) {
+                    val oArr = JSONArray()
+                    p.ocrLines.forEach { ol ->
+                        oArr.put(
+                            JSONObject()
+                                .put("t", ol.text)
+                                .put("l", ol.left.toDouble())
+                                .put("y0", ol.top.toDouble())
+                                .put("r", ol.right.toDouble())
+                                .put("y1", ol.bottom.toDouble())
+                        )
+                    }
+                    pj.put("ocrLines", oArr)
+                }
+                if (!p.note.isNullOrBlank()) pj.put("note", p.note)
                 pages.put(pj)
             }
             val obj = JSONObject()
@@ -192,6 +439,7 @@ class DocumentStore(context: Context) {
                 .put("createdAt", doc.createdAt)
                 .put("pages", pages)
             if (doc.deletedAt != null) obj.put("deletedAt", doc.deletedAt)
+            if (!doc.folderId.isNullOrBlank()) obj.put("folderId", doc.folderId)
             array.put(obj)
         }
         val stream = indexFile.startWrite()
@@ -205,7 +453,7 @@ class DocumentStore(context: Context) {
     }
 
     // ---------------------------------------------------------------------
-    // U3: Sao chép ảnh từ Android Photo Picker (URI) vào cache phiên (0 quyền bộ nhớ!)
+    // Sao chép ảnh từ Android Photo Picker (URI) vào cache phiên (0 quyền bộ nhớ!)
     // ---------------------------------------------------------------------
     suspend fun copyUrisToSession(uris: List<Uri>): List<File> = withContext(Dispatchers.IO) {
         val dir = sessionCacheDir()
@@ -227,10 +475,39 @@ class DocumentStore(context: Context) {
     }
 
     // ---------------------------------------------------------------------
+    // Ghép trang từ nhiều tài liệu sang tài liệu mới (Merge Docs / Copy Pages)
+    // ---------------------------------------------------------------------
+    suspend fun copyPagesToDoc(targetDocId: String, sourcePairs: List<Pair<String, ScanPage>>): List<ScanPage> =
+        withContext(Dispatchers.IO) {
+            val destDir = docDir(targetDocId)
+            sourcePairs.mapNotNull { (srcDocId, page) ->
+                try {
+                    val newId = UUID.randomUUID().toString().substring(0, 12)
+                    val srcFile = pageFile(srcDocId, page)
+                    if (!srcFile.exists()) return@mapNotNull null
+                    val destFile = File(destDir, "$newId.jpg")
+                    srcFile.copyTo(destFile, overwrite = true)
+
+                    var newRawName: String? = null
+                    val srcRaw = page.rawFileName?.let { File(File(docsRoot, srcDocId), it) }
+                    if (srcRaw != null && srcRaw.exists()) {
+                        val destRaw = File(destDir, "raw_$newId.jpg")
+                        srcRaw.copyTo(destRaw, overwrite = true)
+                        newRawName = destRaw.name
+                    }
+                    page.copy(id = newId, fileName = destFile.name, rawFileName = newRawName, revision = 1)
+                } catch (e: Exception) {
+                    e.printStackTrace()
+                    null
+                }
+            }
+        }
+
+    // ---------------------------------------------------------------------
     // Nhập ảnh từ phiên Camera vào thư mục tài liệu (GIỮ BẢN GỐC KHÔNG PHÁ HỦY)
     // ---------------------------------------------------------------------
     suspend fun importCapturedPhotos(docId: String, photos: List<CapturedPhoto>): List<ScanPage> = coroutineScope {
-        val dir = File(docsRoot, docId).apply { mkdirs() }
+        val dir = docDir(docId)
         photos.map { photo ->
             async(imageDispatcher) {
                 val pageId = UUID.randomUUID().toString().substring(0, 12)
@@ -244,14 +521,12 @@ class DocumentStore(context: Context) {
                     val savedRawName = if (!sameFile && photo.rawFile.exists()) {
                         if (importFile(photo.rawFile, rawDest, maxQuality = 82)) rawDest.name else null
                     } else if (sameFile && dest.exists()) {
-                        // Ảnh gốc chưa cắt/lọc -> sao bản gốc để sau này vẫn có thể cắt/lọc không phá hủy
                         try {
                             dest.copyTo(rawDest, overwrite = true)
                             rawDest.name
                         } catch (_: Exception) { null }
                     } else null
 
-                    // Dọn sạch các file tạm của phiên camera
                     if (photo.file.exists()) photo.file.delete()
                     if (!sameFile && photo.rawFile.exists()) photo.rawFile.delete()
                     photo.trimmedFile?.takeIf { it.exists() }?.delete()
@@ -264,6 +539,7 @@ class DocumentStore(context: Context) {
                         filter = photo.filter,
                         corners = photo.corners?.takeIf { !it.isFullFrame() },
                         dewarpCurved = photo.dewarpCurved,
+                        adjustments = photo.adjustments,
                         revision = 1
                     )
                 } else null
@@ -282,7 +558,6 @@ class DocumentStore(context: Context) {
                     }
                 }
             }
-
             val info = JpegInfo.read(dest) ?: return dest.exists()
             if (maxOf(info.width, info.height) > ExportQuality.HIGH.maxEdgePx) {
                 val tmp = File(dest.parentFile, dest.name + ".tmp")
@@ -299,7 +574,7 @@ class DocumentStore(context: Context) {
     }
 
     // ---------------------------------------------------------------------
-    // Xuất file để gửi (U5: A4 chuẩn/lề + nén 1-bit CCITT G4 cho trang Đen trắng)
+    // Xuất PDF Pro (5 khổ giấy + hướng + lề + số trang + mật khẩu + Searchable OCR + 1-bit CCITT G4)
     // ---------------------------------------------------------------------
     private fun newShareDir(): File {
         shareRoot.listFiles()?.forEach { it.deleteRecursively() }
@@ -309,8 +584,12 @@ class DocumentStore(context: Context) {
     suspend fun exportPdf(
         doc: ScanDoc,
         quality: ExportQuality,
-        pageSize: PdfPageSize = pdfPageSize,
-        addMargin: Boolean = pdfAddMargin
+        options: PdfExportOptions = PdfExportOptions(
+            pageSize = pdfPageSize,
+            orientation = pdfOrientation,
+            marginPt = if (pdfAddMargin) 18f else 0f,
+            showPageNumbers = pdfShowPageNumbers
+        )
     ): File? = withContext(Dispatchers.IO) {
         val startMs = SystemClock.elapsedRealtime()
         val dir = newShareDir()
@@ -320,8 +599,10 @@ class DocumentStore(context: Context) {
             doc.pages.mapIndexed { idx, page ->
                 async(imageDispatcher) {
                     val src = pageFile(doc.id, page)
-                    // U5: Nếu trang ở chế độ Đen trắng (BW) -> nén 1-bit CCITT Group 4 (nhỏ hơn 5-8x, cực nét!)
-                    if (page.filter == DocumentFilter.BW && src.exists()) {
+                    val ocr = if (options.embedOcrText) page.ocrLines else emptyList()
+                    // Trang BW không có overlay màu -> nén 1-bit CCITT Group 4 (nhỏ hơn ~10x, cực sắc cạnh!)
+                    val canCcitt = page.filter == DocumentFilter.BW && !page.hasAnyOverlay && src.exists()
+                    if (canCcitt) {
                         val bwData = encodeBwPageForCcitt4(src, quality.maxEdgePx)
                         if (bwData != null) {
                             return@async FastPdfWriter.PageInput(
@@ -329,41 +610,37 @@ class DocumentStore(context: Context) {
                                 rotation = page.rotation,
                                 ccittG4Bytes = bwData.bytes,
                                 ccittWidth = bwData.width,
-                                ccittHeight = bwData.height
+                                ccittHeight = bwData.height,
+                                ocrLines = ocr
                             )
                         }
                     }
                     if (quality == ExportQuality.HIGH) {
-                        FastPdfWriter.PageInput(src, page.rotation)
+                        FastPdfWriter.PageInput(src, page.rotation, ocrLines = ocr)
                     } else {
                         val info = JpegInfo.read(src)
                         val needsScale = info != null && maxOf(info.width, info.height) > quality.maxEdgePx
                         if (!needsScale && src.length() <= 380 * 1024) {
-                            FastPdfWriter.PageInput(src, page.rotation)
+                            FastPdfWriter.PageInput(src, page.rotation, ocrLines = ocr)
                         } else if (info != null) {
                             val scaled = File(dir, "_p$idx.jpg")
                             if (reencodePage(src, scaled, info, quality.maxEdgePx, 0, quality.jpegQuality)) {
-                                FastPdfWriter.PageInput(scaled, page.rotation)
+                                FastPdfWriter.PageInput(scaled, page.rotation, ocrLines = ocr)
                             } else {
-                                FastPdfWriter.PageInput(src, page.rotation)
+                                FastPdfWriter.PageInput(src, page.rotation, ocrLines = ocr)
                             }
                         } else {
-                            FastPdfWriter.PageInput(src, page.rotation)
+                            FastPdfWriter.PageInput(src, page.rotation, ocrLines = ocr)
                         }
                     }
                 }
             }.awaitAll()
         }
 
-        val pdfMode = when (pageSize) {
-            PdfPageSize.A4 -> FastPdfWriter.PageLayoutMode.A4_STANDARD
-            PdfPageSize.FIT_IMAGE -> FastPdfWriter.PageLayoutMode.FIT_IMAGE
-        }
-        val written = FastPdfWriter.write(
+        val written = FastPdfWriter.writePro(
             output = file,
             pages = inputs,
-            layoutMode = pdfMode,
-            marginPt = if (addMargin) 18f else 0f,
+            options = options,
             title = doc.title
         )
         dir.listFiles()?.forEach { if (it.name.startsWith("_p")) it.delete() }
@@ -372,10 +649,55 @@ class DocumentStore(context: Context) {
                 pages = written,
                 ms = SystemClock.elapsedRealtime() - startMs,
                 sizeBytes = file.length(),
-                qualityName = "${quality.name}_${pageSize.name}"
+                qualityName = "${quality.name}_${options.pageSize.name}"
             )
             file
         } else null
+    }
+
+    /**
+     * Xuất Ảnh dài (Long Image): nối toàn bộ các trang thành 1 ảnh dọc duy nhất gửi Zalo đọc ngay.
+     */
+    suspend fun exportLongImage(doc: ScanDoc, quality: ExportQuality): File? = withContext(Dispatchers.IO) {
+        val dir = newShareDir()
+        val dest = File(dir, safeFileName(doc.title) + "_long.jpg")
+        val sources = doc.pages.map { LongImageExporter.PageSource(pageFile(doc.id, it), it.rotation) }
+        LongImageExporter.exportLongImage(dest, sources, quality)
+    }
+
+    /**
+     * Lưu trực tiếp toàn bộ trang vào Thư viện ảnh (Pictures/ScanVL) bằng MediaStore (0 quyền bộ nhớ trên Android 10+!).
+     */
+    suspend fun saveImagesToGallery(doc: ScanDoc, quality: ExportQuality): Int = withContext(Dispatchers.IO) {
+        val files = exportImages(doc, quality)
+        if (files.isEmpty()) return@withContext 0
+        val resolver = appContext.contentResolver
+        var savedCount = 0
+        for (f in files) {
+            try {
+                val values = ContentValues().apply {
+                    put(MediaStore.Images.Media.DISPLAY_NAME, f.name)
+                    put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        put(MediaStore.Images.Media.RELATIVE_PATH, Environment.DIRECTORY_PICTURES + "/ScanVL")
+                        put(MediaStore.Images.Media.IS_PENDING, 1)
+                    }
+                }
+                val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values) ?: continue
+                resolver.openOutputStream(uri)?.use { out ->
+                    f.inputStream().buffered(64 * 1024).use { it.copyTo(out, 64 * 1024) }
+                }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    values.clear()
+                    values.put(MediaStore.Images.Media.IS_PENDING, 0)
+                    resolver.update(uri, values, null, null)
+                }
+                savedCount++
+            } catch (e: Exception) {
+                e.printStackTrace()
+            }
+        }
+        savedCount
     }
 
     private data class CcittEncoded(val bytes: ByteArray, val width: Int, val height: Int)
@@ -525,11 +847,14 @@ class DocumentStore(context: Context) {
         private const val KEY_AUTO_CROP = "auto_crop_enabled"
         private const val KEY_AUTO_SNAP_LEVEL = "auto_snap_level"
         private const val KEY_SHOW_LEVEL = "show_level_indicator"
+        private const val KEY_CAMERA_GRID = "camera_grid_overlay"
         private const val KEY_AUTO_ROTATE = "auto_rotate_enabled"
         private const val KEY_DEFAULT_FILTER = "default_filter"
         private const val KEY_QUALITY = "export_quality"
         private const val KEY_PDF_PAGE_SIZE = "pdf_page_size"
+        private const val KEY_PDF_ORIENTATION = "pdf_orientation"
         private const val KEY_PDF_MARGIN = "pdf_add_margin"
+        private const val KEY_PDF_PAGE_NUMS = "pdf_show_page_nums"
 
         fun safeFileName(title: String): String =
             title.replace(Regex("[\\\\/:*?\"<>|\\n\\r\\t]"), "_").trim().trim('.').ifEmpty { "ScanVL" }.take(80)

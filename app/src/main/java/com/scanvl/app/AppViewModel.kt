@@ -8,20 +8,34 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.scanvl.app.camera.BookPageSplitter
 import com.scanvl.app.camera.DocumentCornersNorm
 import com.scanvl.app.camera.DocumentCropper
 import com.scanvl.app.camera.DocumentOrientationDetector
+import com.scanvl.app.camera.IdCardComposer
+import com.scanvl.app.camera.NormPoint
+import com.scanvl.app.camera.PageAnnotationRenderer
 import com.scanvl.app.data.CameraScanTab
 import com.scanvl.app.data.CameraSession
 import com.scanvl.app.data.CapturedPhoto
+import com.scanvl.app.data.DocFolder
+import com.scanvl.app.data.DocSortMode
 import com.scanvl.app.data.DocumentFilter
 import com.scanvl.app.data.DocumentStore
 import com.scanvl.app.data.ExportQuality
+import com.scanvl.app.data.ImageAdjustments
+import com.scanvl.app.data.MarkupStroke
+import com.scanvl.app.data.PdfExportOptions
+import com.scanvl.app.data.PdfOrientation
 import com.scanvl.app.data.PdfPageSize
 import com.scanvl.app.data.QuickSendAction
+import com.scanvl.app.data.SavedSignature
 import com.scanvl.app.data.ScanDoc
 import com.scanvl.app.data.ScanPage
+import com.scanvl.app.data.SignaturePlacement
+import com.scanvl.app.data.WatermarkSpec
 import com.scanvl.app.nativecore.ScanVlNative
+import com.scanvl.app.ocr.DocumentOcrEngine
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -50,6 +64,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     var docs by mutableStateOf<List<ScanDoc>>(emptyList())
         private set
+    var folders by mutableStateOf<List<DocFolder>>(emptyList())
+        private set
+    var signatures by mutableStateOf<List<SavedSignature>>(emptyList())
+        private set
+    var selectedFolderId by mutableStateOf<String?>(null)
+    var sortMode by mutableStateOf(DocSortMode.NEWEST)
     var loaded by mutableStateOf(false)
         private set
     var openDocId by mutableStateOf<String?>(null)
@@ -62,7 +82,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         private set
     var pdfPageSize by mutableStateOf(store.pdfPageSize)
         private set
+    var pdfOrientation by mutableStateOf(store.pdfOrientation)
+        private set
     var pdfAddMargin by mutableStateOf(store.pdfAddMargin)
+        private set
+    var pdfShowPageNumbers by mutableStateOf(store.pdfShowPageNumbers)
         private set
     var autoLaunchCamera by mutableStateOf(store.autoLaunchCamera)
         private set
@@ -75,6 +99,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         private set
     var showLevelIndicator by mutableStateOf(store.showLevelIndicator)
         private set
+    var showCameraGrid by mutableStateOf(store.showCameraGrid)
+        private set
     var isAutoRotateEnabled by mutableStateOf(store.isAutoRotateEnabled)
         private set
     var defaultFilter by mutableStateOf(store.defaultFilter)
@@ -86,6 +112,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         private set
     val sessionPhotos = mutableStateListOf<CapturedPhoto>()
     var quickSendPhotoId by mutableStateOf<String?>(null)
+    var idCardFrontRaw by mutableStateOf<File?>(null)
+        private set
 
     @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
     private val photoProcessDispatcher = Dispatchers.Default.limitedParallelism(1)
@@ -109,6 +137,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
         viewModelScope.launch {
             docs = store.load()
+            folders = store.loadFolders()
+            signatures = store.loadSignatures()
             loaded = true
             store.sweepOrphans(docs, startedAt)
         }
@@ -134,10 +164,37 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         store.pdfPageSize = size
     }
 
+    fun updatePdfOrientation(orient: PdfOrientation) {
+        pdfOrientation = orient
+        store.pdfOrientation = orient
+    }
+
     fun togglePdfAddMargin() {
         val next = !pdfAddMargin
         pdfAddMargin = next
         store.pdfAddMargin = next
+    }
+
+    fun togglePdfPageNumbers() {
+        val next = !pdfShowPageNumbers
+        pdfShowPageNumbers = next
+        store.pdfShowPageNumbers = next
+    }
+
+    fun currentPdfOptions(password: String = "", embedOcr: Boolean = true): PdfExportOptions = PdfExportOptions(
+        pageSize = pdfPageSize,
+        orientation = pdfOrientation,
+        marginPt = if (pdfAddMargin) 18f else 0f,
+        showPageNumbers = pdfShowPageNumbers,
+        password = password,
+        embedOcrText = embedOcr
+    )
+
+    fun toggleShowCameraGrid(): Boolean {
+        val next = !showCameraGrid
+        showCameraGrid = next
+        store.showCameraGrid = next
+        return next
     }
 
     fun toggleAutoLaunchCamera() {
@@ -182,24 +239,19 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun cycleDefaultFilter(): DocumentFilter {
-        val next = when (defaultFilter) {
-            DocumentFilter.DOCUMENT -> DocumentFilter.GRAYSCALE
-            DocumentFilter.GRAYSCALE -> DocumentFilter.BW
-            DocumentFilter.BW -> DocumentFilter.ORIGINAL
-            DocumentFilter.ORIGINAL -> DocumentFilter.DOCUMENT
-        }
+        val all = DocumentFilter.entries
+        val next = all[(all.indexOf(defaultFilter) + 1) % all.size]
         defaultFilter = next
         store.defaultFilter = next
         return next
     }
 
-    // ------------------------------------------------------------------
-    // Quản lý phiên Camera (Chụp mới, Thêm trang, Chụp lại 1 trang)
-    // ------------------------------------------------------------------
     fun openCamera(tab: CameraScanTab, targetDocId: String? = null) {
         cancelAllPhotoJobs()
         sessionPhotos.clear()
         quickSendPhotoId = null
+        idCardFrontRaw?.delete()
+        idCardFrontRaw = null
         cameraSession = CameraSession(tab, targetDocId, retakePageId = null)
     }
 
@@ -208,11 +260,22 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         cancelAllPhotoJobs()
         sessionPhotos.clear()
         quickSendPhotoId = null
+        idCardFrontRaw?.delete()
+        idCardFrontRaw = null
         cameraSession = CameraSession(CameraScanTab.SINGLE, targetDocId = docId, retakePageId = pageId)
     }
 
     fun updateCameraTab(tab: CameraScanTab) {
+        if (tab != CameraScanTab.ID_CARD) {
+            idCardFrontRaw?.delete()
+            idCardFrontRaw = null
+        }
         cameraSession = cameraSession?.copy(tab = tab)
+    }
+
+    fun clearIdCardFront() {
+        idCardFrontRaw?.delete()
+        idCardFrontRaw = null
     }
 
     fun closeCameraAndDiscard() {
@@ -220,10 +283,109 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val toDelete = sessionPhotos.toList()
         sessionPhotos.clear()
         quickSendPhotoId = null
+        idCardFrontRaw?.delete()
+        idCardFrontRaw = null
         cameraSession = null
         ioPersistScope.launch {
             toDelete.forEach { cleanupTempPhoto(it) }
             store.cleanSessionCache()
+        }
+    }
+
+    /**
+     * Chế độ CCCD/Thẻ 2 mặt:
+     * - Lần chụp 1: lưu tạm Mặt trước -> tự chuyển nhắc chụp Mặt sau.
+     * - Lần chụp 2: tự cắt phẳng 2 mặt + ghép căn giữa chuẩn tỉ lệ thực lên 1 trang A4 -> mở Xem nhanh gửi ngay!
+     */
+    fun enqueueIdCardShot(rawFile: File) {
+        val front = idCardFrontRaw
+        if (front == null || !front.exists()) {
+            idCardFrontRaw = rawFile
+            return
+        }
+        idCardFrontRaw = null
+        val outFile = File(rawFile.parentFile, "IDCARD_${System.currentTimeMillis()}_a4.jpg")
+        val placeholder = CapturedPhoto(
+            rawFile = outFile,
+            file = outFile,
+            filter = DocumentFilter.LIGHTEN,
+            isCropped = true,
+            isProcessing = true
+        )
+        sessionPhotos.add(placeholder)
+        quickSendPhotoId = placeholder.id
+
+        viewModelScope.launch(photoProcessDispatcher) {
+            val ok = IdCardComposer.composeTwoSidesOnA4(
+                frontRaw = front,
+                backRaw = rawFile,
+                outFile = outFile,
+                filter = DocumentFilter.LIGHTEN
+            )
+            front.delete()
+            rawFile.delete()
+            withContext(Dispatchers.Main) {
+                val idx = sessionPhotos.indexOfFirst { it.id == placeholder.id }
+                if (idx >= 0) {
+                    if (ok) {
+                        val cur = sessionPhotos[idx]
+                        sessionPhotos[idx] = cur.copy(
+                            rawFile = outFile,
+                            file = outFile,
+                            revision = cur.revision + 1,
+                            isProcessing = false
+                        )
+                    } else {
+                        sessionPhotos.removeAt(idx)
+                        if (quickSendPhotoId == placeholder.id) quickSendPhotoId = null
+                    }
+                }
+            }
+        }
+    }
+
+    /**
+     * Chế độ Sách 2 trang (Book Mode): chụp 1 phát tách thành 2 trang Trái/Phải + tự làm phẳng cong Coons + khử bóng gáy!
+     */
+    fun enqueueBookSpreadShot(spreadRaw: File) {
+        val filter = defaultFilter
+        viewModelScope.launch {
+            busy = "Đang tách & làm phẳng 2 trang sách…"
+            val split = withContext(photoProcessDispatcher) {
+                BookPageSplitter.splitAndProcessBookSpread(
+                    spreadFile = spreadRaw,
+                    cacheDir = store.sessionCacheDir(),
+                    filter = filter
+                )
+            }
+            spreadRaw.delete()
+            if (split != null) {
+                sessionPhotos.add(
+                    CapturedPhoto(
+                        rawFile = split.leftRaw,
+                        file = split.leftOut,
+                        filter = filter,
+                        isCropped = true,
+                        dewarpCurved = true,
+                        confidence = 0.95f,
+                        revision = 1,
+                        isProcessing = false
+                    )
+                )
+                sessionPhotos.add(
+                    CapturedPhoto(
+                        rawFile = split.rightRaw,
+                        file = split.rightOut,
+                        filter = filter,
+                        isCropped = true,
+                        dewarpCurved = true,
+                        confidence = 0.95f,
+                        revision = 1,
+                        isProcessing = false
+                    )
+                )
+            }
+            busy = null
         }
     }
 
@@ -448,7 +610,25 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             manualCorners = keepCorners,
             lockedLiveCorners = null,
             dewarpCurved = cur.dewarpCurved,
-            reuseTrimmed = (cur.isCropped && cur.trimmedFile?.exists() == true)
+            reuseTrimmed = (cur.isCropped && cur.trimmedFile?.exists() == true),
+            adjustments = cur.adjustments
+        )
+    }
+
+    fun updateSessionAdjustments(index: Int, adjustments: ImageAdjustments) {
+        val cur = sessionPhotos.getOrNull(index) ?: return
+        if (cur.adjustments == adjustments && !cur.isProcessing) return
+        sessionPhotos[index] = cur.copy(adjustments = adjustments, isProcessing = true)
+        val keepCorners = if (cur.isCropped && cur.corners != null) cur.corners else DocumentCornersNorm.fullFrame()
+        schedulePhotoRender(
+            photoId = cur.id,
+            autoCrop = false,
+            filter = cur.filter,
+            manualCorners = keepCorners,
+            lockedLiveCorners = null,
+            dewarpCurved = cur.dewarpCurved,
+            reuseTrimmed = (cur.isCropped && cur.trimmedFile?.exists() == true),
+            adjustments = adjustments
         )
     }
 
@@ -483,6 +663,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         dewarpCurved: Boolean = false,
         reuseTrimmed: Boolean = false,
         detectOrientation: Boolean = false,
+        adjustments: ImageAdjustments = ImageAdjustments(),
         onDone: ((Boolean) -> Unit)? = null
     ) {
         activePhotoJobs.remove(photoId)?.cancel()
@@ -503,7 +684,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 dewarpCurved = dewarpCurved,
                 trimmedFile = trimFile,
                 reuseTrimmedIfValid = reuseTrimmed,
-                detectOrientation = detectOrientation
+                detectOrientation = detectOrientation,
+                adjustments = adjustments
             )
 
             withContext(Dispatchers.Main) {
@@ -521,6 +703,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                             corners = result.resolvedCorners,
                             isCropped = result.wasCropped,
                             dewarpCurved = dewarpCurved && result.wasCropped,
+                            detectedCurvedHint = result.detectedCurvedHint,
                             confidence = result.confidence,
                             revision = latest.revision + 1,
                             isProcessing = false
@@ -603,28 +786,43 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     // ------------------------------------------------------------------
-    // U3 + U6 + U8: Sửa KHÔNG PHÁ HỦY sau khi lưu trong EditorScreen
+    // Sửa KHÔNG PHÁ HỦY sau khi lưu trong EditorScreen (4 góc, 6 bộ lọc, 3 thanh trượt,
+    // Phẳng cong, Tẩy thông minh, Chú thích/Che mờ, Chữ ký điện tử, Dấu chìm, OCR)
     // ------------------------------------------------------------------
-    fun updateSavedPageCorners(docId: String, pageId: String, newCorners: DocumentCornersNorm) {
+    private fun rerenderSavedPage(
+        docId: String,
+        pageId: String,
+        busyMsg: String,
+        reuseTrimmed: Boolean,
+        autoCropWhenNull: Boolean = false,
+        transform: (ScanPage) -> ScanPage
+    ) {
         val d = doc(docId) ?: return
-        val page = d.pages.firstOrNull { it.id == pageId } ?: return
-        val rawFile = store.rawPageFile(docId, page)
-        val outFile = store.pageFile(docId, page)
+        val before = d.pages.firstOrNull { it.id == pageId } ?: return
+        val target = transform(before)
+        val rawFile = store.rawPageFile(docId, target)
+        val outFile = store.pageFile(docId, target)
         val trimFile = store.trimmedCacheFile(docId, pageId)
-        val isFull = newCorners.isFullFrame()
+        val cornersParam = if (autoCropWhenNull && target.corners == null) null
+        else target.corners?.takeIf { !it.isFullFrame() } ?: DocumentCornersNorm.fullFrame()
 
         viewModelScope.launch {
-            busy = "Đang căn chỉnh lại 4 góc…"
+            busy = busyMsg
             val res = withContext(photoProcessDispatcher) {
                 DocumentCropper.renderFromRaw(
                     rawFile = rawFile,
                     outFile = outFile,
-                    autoCrop = false,
-                    filter = page.filter,
-                    manualCorners = newCorners,
-                    dewarpCurved = page.dewarpCurved && !isFull,
+                    autoCrop = (autoCropWhenNull && target.corners == null),
+                    filter = target.filter,
+                    manualCorners = cornersParam,
+                    dewarpCurved = target.dewarpCurved,
                     trimmedFile = trimFile,
-                    reuseTrimmedIfValid = false
+                    reuseTrimmedIfValid = reuseTrimmed && trimFile.exists(),
+                    adjustments = target.adjustments,
+                    markups = target.markups,
+                    signatures = target.signatures,
+                    watermark = target.watermark,
+                    signatureDir = store.signaturesDir()
                 )
             }
             if (res != null) {
@@ -635,9 +833,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     curDoc.copy(
                         pages = curDoc.pages.map { p ->
                             if (p.id == pageId) {
-                                p.copy(
-                                    corners = if (isFull) null else newCorners,
-                                    dewarpCurved = page.dewarpCurved && !isFull,
+                                target.copy(
+                                    corners = if (autoCropWhenNull && res.resolvedCorners != null) res.resolvedCorners else target.corners,
+                                    dewarpCurved = if (autoCropWhenNull) (target.dewarpCurved && res.wasCropped) else target.dewarpCurved,
                                     revision = p.revision + 1
                                 )
                             } else p
@@ -649,40 +847,72 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    fun updateSavedPageCorners(docId: String, pageId: String, newCorners: DocumentCornersNorm) {
+        val isFull = newCorners.isFullFrame()
+        rerenderSavedPage(docId, pageId, "Đang căn chỉnh lại 4 góc…", reuseTrimmed = false) { p ->
+            p.copy(corners = if (isFull) null else newCorners, dewarpCurved = p.dewarpCurved && !isFull)
+        }
+    }
+
     fun applySavedPageFilter(docId: String, pageId: String, filter: DocumentFilter) {
         val d = doc(docId) ?: return
         val page = d.pages.firstOrNull { it.id == pageId } ?: return
         if (page.filter == filter) return
-        val rawFile = store.rawPageFile(docId, page)
-        val outFile = store.pageFile(docId, page)
-        val trimFile = store.trimmedCacheFile(docId, pageId)
-        val corners = page.corners?.takeIf { !it.isFullFrame() } ?: DocumentCornersNorm.fullFrame()
+        rerenderSavedPage(docId, pageId, "Đang áp dụng bộ lọc ${filter.label}…", reuseTrimmed = true) { p ->
+            p.copy(filter = filter)
+        }
+    }
 
+    fun updateSavedPageAdjustments(docId: String, pageId: String, adjustments: ImageAdjustments) {
+        rerenderSavedPage(docId, pageId, "Đang tinh chỉnh ánh sáng & độ nét…", reuseTrimmed = true) { p ->
+            p.copy(adjustments = adjustments)
+        }
+    }
+
+    fun updateSavedPageMarkups(docId: String, pageId: String, markups: List<MarkupStroke>) {
+        rerenderSavedPage(docId, pageId, "Đang áp dụng tẩy xóa & chú thích…", reuseTrimmed = true) { p ->
+            p.copy(markups = markups)
+        }
+    }
+
+    fun updateSavedPageSignatures(docId: String, pageId: String, signatures: List<SignaturePlacement>) {
+        rerenderSavedPage(docId, pageId, "Đang đóng chữ ký lên trang…", reuseTrimmed = true) { p ->
+            p.copy(signatures = signatures)
+        }
+    }
+
+    fun applySavedPageWatermark(docId: String, pageId: String, watermark: WatermarkSpec?) {
+        rerenderSavedPage(docId, pageId, if (watermark == null) "Đang gỡ dấu chìm…" else "Đang đóng dấu chìm…", reuseTrimmed = true) { p ->
+            p.copy(watermark = watermark)
+        }
+    }
+
+    fun applyWatermarkToAllSavedPages(docId: String, watermark: WatermarkSpec?) {
+        val d = doc(docId) ?: return
+        if (d.pages.isEmpty()) return
         viewModelScope.launch {
-            busy = "Đang áp dụng bộ lọc ${filter.label}…"
-            val res = withContext(photoProcessDispatcher) {
-                DocumentCropper.renderFromRaw(
-                    rawFile = rawFile,
-                    outFile = outFile,
-                    autoCrop = false,
-                    filter = filter,
-                    manualCorners = corners,
-                    dewarpCurved = page.dewarpCurved,
-                    trimmedFile = trimFile,
-                    reuseTrimmedIfValid = trimFile.exists()
-                )
-            }
-            if (res != null) {
-                if (res.outputFile.absolutePath == rawFile.absolutePath && rawFile.absolutePath != outFile.absolutePath) {
-                    withContext(Dispatchers.IO) { rawFile.copyTo(outFile, overwrite = true) }
-                }
-                editDoc(docId) { curDoc ->
-                    curDoc.copy(
-                        pages = curDoc.pages.map { p ->
-                            if (p.id == pageId) p.copy(filter = filter, revision = p.revision + 1) else p
-                        }
+            busy = if (watermark == null) "Đang gỡ dấu chìm ${d.pages.size} trang…" else "Đang đóng dấu chìm ${d.pages.size} trang…"
+            withContext(photoProcessDispatcher) {
+                d.pages.forEach { page ->
+                    val updated = page.copy(watermark = watermark)
+                    val rawFile = store.rawPageFile(docId, updated)
+                    val outFile = store.pageFile(docId, updated)
+                    val trimFile = store.trimmedCacheFile(docId, updated.id)
+                    val corners = updated.corners?.takeIf { !it.isFullFrame() } ?: DocumentCornersNorm.fullFrame()
+                    val res = DocumentCropper.renderFromRaw(
+                        rawFile = rawFile, outFile = outFile, autoCrop = false,
+                        filter = updated.filter, manualCorners = corners, dewarpCurved = updated.dewarpCurved,
+                        trimmedFile = trimFile, reuseTrimmedIfValid = trimFile.exists(),
+                        adjustments = updated.adjustments, markups = updated.markups,
+                        signatures = updated.signatures, watermark = updated.watermark, signatureDir = store.signaturesDir()
                     )
+                    if (res != null && res.outputFile.absolutePath == rawFile.absolutePath && rawFile.absolutePath != outFile.absolutePath) {
+                        rawFile.copyTo(outFile, overwrite = true)
+                    }
                 }
+            }
+            editDoc(docId) { cur ->
+                cur.copy(pages = cur.pages.map { it.copy(watermark = watermark, revision = it.revision + 1) })
             }
             busy = null
         }
@@ -695,19 +925,17 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             busy = "Đang áp dụng \"${filter.label}\" cho ${d.pages.size} trang…"
             withContext(photoProcessDispatcher) {
                 d.pages.forEach { page ->
-                    val rawFile = store.rawPageFile(docId, page)
-                    val outFile = store.pageFile(docId, page)
-                    val trimFile = store.trimmedCacheFile(docId, page.id)
-                    val corners = page.corners?.takeIf { !it.isFullFrame() } ?: DocumentCornersNorm.fullFrame()
+                    val updated = page.copy(filter = filter)
+                    val rawFile = store.rawPageFile(docId, updated)
+                    val outFile = store.pageFile(docId, updated)
+                    val trimFile = store.trimmedCacheFile(docId, updated.id)
+                    val corners = updated.corners?.takeIf { !it.isFullFrame() } ?: DocumentCornersNorm.fullFrame()
                     val res = DocumentCropper.renderFromRaw(
-                        rawFile = rawFile,
-                        outFile = outFile,
-                        autoCrop = false,
-                        filter = filter,
-                        manualCorners = corners,
-                        dewarpCurved = page.dewarpCurved,
-                        trimmedFile = trimFile,
-                        reuseTrimmedIfValid = trimFile.exists()
+                        rawFile = rawFile, outFile = outFile, autoCrop = false,
+                        filter = updated.filter, manualCorners = corners, dewarpCurved = updated.dewarpCurved,
+                        trimmedFile = trimFile, reuseTrimmedIfValid = trimFile.exists(),
+                        adjustments = updated.adjustments, markups = updated.markups,
+                        signatures = updated.signatures, watermark = updated.watermark, signatureDir = store.signaturesDir()
                     )
                     if (res != null && res.outputFile.absolutePath == rawFile.absolutePath && rawFile.absolutePath != outFile.absolutePath) {
                         rawFile.copyTo(outFile, overwrite = true)
@@ -727,39 +955,186 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val d = doc(docId) ?: return
         val page = d.pages.firstOrNull { it.id == pageId } ?: return
         val nextCurved = !page.dewarpCurved
-        val rawFile = store.rawPageFile(docId, page)
-        val outFile = store.pageFile(docId, page)
-        val trimFile = store.trimmedCacheFile(docId, pageId)
-        val corners = page.corners?.takeIf { !it.isFullFrame() }
+        rerenderSavedPage(
+            docId = docId,
+            pageId = pageId,
+            busyMsg = if (nextCurved) "Đang làm phẳng trang cong…" else "Đang chuyển về phẳng chuẩn…",
+            reuseTrimmed = false,
+            autoCropWhenNull = true
+        ) { p -> p.copy(dewarpCurved = nextCurved) }
+    }
 
+    // ------------------------------------------------------------------
+    // Thư viện Chữ ký điện tử (vẽ tay hoặc chụp từ giấy tách nền trong suốt)
+    // ------------------------------------------------------------------
+    fun createHandwrittenSignature(
+        strokes: List<List<NormPoint>>,
+        colorArgb: Int,
+        onCreated: (SavedSignature?) -> Unit
+    ) {
         viewModelScope.launch {
-            busy = if (nextCurved) "Đang làm phẳng trang cong…" else "Đang chuyển về phẳng chuẩn…"
-            val res = withContext(photoProcessDispatcher) {
-                DocumentCropper.renderFromRaw(
-                    rawFile = rawFile,
-                    outFile = outFile,
-                    autoCrop = (corners == null),
-                    filter = page.filter,
-                    manualCorners = corners,
-                    dewarpCurved = nextCurved,
-                    trimmedFile = trimFile,
-                    reuseTrimmedIfValid = false
-                )
+            val saved = withContext(Dispatchers.Default) {
+                val bmp = PageAnnotationRenderer.renderHandwrittenSignaturePng(strokes, colorArgb) ?: return@withContext null
+                try { store.saveSignatureBitmap(bmp) } finally { bmp.recycle() }
             }
-            if (res != null) {
-                editDoc(docId) { curDoc ->
-                    curDoc.copy(
-                        pages = curDoc.pages.map { p ->
-                            if (p.id == pageId) {
-                                p.copy(
-                                    corners = res.resolvedCorners ?: p.corners,
-                                    dewarpCurved = nextCurved && res.wasCropped,
-                                    revision = p.revision + 1
-                                )
-                            } else p
+            if (saved != null) signatures = listOf(saved) + signatures
+            onCreated(saved)
+        }
+    }
+
+    fun importSignatureFromUri(uri: Uri, inkTintArgb: Int? = null, onCreated: (SavedSignature?) -> Unit) {
+        viewModelScope.launch {
+            busy = "Đang tách nền chữ ký…"
+            val files = store.copyUrisToSession(listOf(uri))
+            val saved = if (files.isNotEmpty()) {
+                withContext(Dispatchers.Default) {
+                    val (bmp, _) = DocumentCropper.decodeBoundedBitmap(files.first(), maxEdge = 1200)
+                    files.first().delete()
+                    if (bmp == null) return@withContext null
+                    val extracted = try {
+                        PageAnnotationRenderer.extractTransparentSignature(bmp, inkTintArgb)
+                    } finally {
+                        bmp.recycle()
+                    }
+                    if (extracted != null) {
+                        try { store.saveSignatureBitmap(extracted) } finally { extracted.recycle() }
+                    } else null
+                }
+            } else null
+            if (saved != null) signatures = listOf(saved) + signatures
+            busy = null
+            onCreated(saved)
+        }
+    }
+
+    fun deleteSavedSignature(sig: SavedSignature) {
+        signatures = signatures.filterNot { it.id == sig.id }
+        viewModelScope.launch { store.deleteSignature(sig.fileName) }
+    }
+
+    // ------------------------------------------------------------------
+    // OCR Offline Tiếng Việt + Ghi chú trang
+    // ------------------------------------------------------------------
+    fun runOcrOnPage(docId: String, pageId: String, onDone: (String, String?) -> Unit) {
+        val d = doc(docId) ?: return
+        val page = d.pages.firstOrNull { it.id == pageId } ?: return
+        val file = store.pageFile(docId, page)
+        viewModelScope.launch {
+            busy = "Đang nhận diện chữ (OCR Offline)…"
+            val res = DocumentOcrEngine.recognizeFile(file, page.rotation)
+            if (res.errorMessage == null) {
+                editDoc(docId, recordUndo = false) { cur ->
+                    cur.copy(
+                        pages = cur.pages.map { p ->
+                            if (p.id == pageId) p.copy(ocrText = res.fullText, ocrLines = res.lines) else p
                         }
                     )
                 }
+            }
+            busy = null
+            onDone(res.fullText, res.errorMessage)
+        }
+    }
+
+    fun updatePageNote(docId: String, pageId: String, note: String) {
+        val clean = note.trim().takeIf { it.isNotEmpty() }
+        editDoc(docId) { cur ->
+            cur.copy(pages = cur.pages.map { if (it.id == pageId) it.copy(note = clean) else it })
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Thư mục (Folders) & Ghép / Tách / Nhân bản tài liệu
+    // ------------------------------------------------------------------
+    fun createFolder(name: String) {
+        val clean = name.trim()
+        if (clean.isEmpty()) return
+        val next = folders + DocFolder(name = clean)
+        folders = next
+        ioPersistScope.launch { store.saveFolders(next) }
+    }
+
+    fun renameFolder(folderId: String, newName: String) {
+        val clean = newName.trim()
+        if (clean.isEmpty()) return
+        val next = folders.map { if (it.id == folderId) it.copy(name = clean) else it }
+        folders = next
+        ioPersistScope.launch { store.saveFolders(next) }
+    }
+
+    fun deleteFolder(folderId: String) {
+        val nextFolders = folders.filterNot { it.id == folderId }
+        folders = nextFolders
+        if (selectedFolderId == folderId) selectedFolderId = null
+        docs = docs.map { if (it.folderId == folderId) it.copy(folderId = null) else it }
+        ioPersistScope.launch { store.saveFolders(nextFolders) }
+        persist(immediate = true)
+    }
+
+    fun moveDocsToFolder(docIds: Set<String>, folderId: String?) {
+        if (docIds.isEmpty()) return
+        docs = docs.map { if (it.id in docIds) it.copy(folderId = folderId) else it }
+        persist(immediate = true)
+    }
+
+    fun mergeDocs(docIds: List<String>, newTitle: String, onDone: ((String) -> Unit)? = null) {
+        val selected = docIds.mapNotNull { doc(it) }.filter { !it.isInTrash && it.pages.isNotEmpty() }
+        if (selected.size < 2) return
+        viewModelScope.launch {
+            busy = "Đang ghép ${selected.size} tài liệu…"
+            val newId = UUID.randomUUID().toString()
+            val pairs = selected.flatMap { d -> d.pages.map { p -> d.id to p } }
+            val copiedPages = store.copyPagesToDoc(newId, pairs)
+            if (copiedPages.isNotEmpty()) {
+                val title = newTitle.trim().ifEmpty { "Gộp ${selected.first().title}" }
+                val newDoc = ScanDoc(
+                    id = newId,
+                    title = title,
+                    createdAt = System.currentTimeMillis(),
+                    pages = copiedPages,
+                    folderId = selectedFolderId
+                )
+                docs = listOf(newDoc) + docs
+                persist(immediate = true)
+                onDone?.invoke(newId)
+            }
+            busy = null
+        }
+    }
+
+    fun duplicatePage(docId: String, pageId: String) {
+        val d = doc(docId) ?: return
+        val idx = d.pages.indexOfFirst { it.id == pageId }
+        if (idx < 0) return
+        val srcPage = d.pages[idx]
+        viewModelScope.launch {
+            val copied = store.copyPagesToDoc(docId, listOf(docId to srcPage)).firstOrNull() ?: return@launch
+            editDoc(docId) { cur ->
+                val list = cur.pages.toMutableList()
+                list.add((idx + 1).coerceAtMost(list.size), copied)
+                cur.copy(pages = list)
+            }
+        }
+    }
+
+    fun extractPageToNewDoc(docId: String, pageId: String, onCreated: (String) -> Unit) {
+        val d = doc(docId) ?: return
+        val srcPage = d.pages.firstOrNull { it.id == pageId } ?: return
+        viewModelScope.launch {
+            busy = "Đang tách trang sang tài liệu mới…"
+            val newId = UUID.randomUUID().toString()
+            val copied = store.copyPagesToDoc(newId, listOf(docId to srcPage))
+            if (copied.isNotEmpty()) {
+                val newDoc = ScanDoc(
+                    id = newId,
+                    title = "${d.title} (Trang tách)",
+                    createdAt = System.currentTimeMillis(),
+                    pages = copied,
+                    folderId = d.folderId
+                )
+                docs = listOf(newDoc) + docs
+                persist(immediate = true)
+                onCreated(newId)
             }
             busy = null
         }
@@ -875,17 +1250,16 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     // ------------------------------------------------------------------
-    // Xuất file để gửi
+    // Xuất file để gửi (PDF Pro, Ảnh rời, Ảnh dài Long Image, Lưu Thư viện)
     // ------------------------------------------------------------------
-    fun exportPdf(docId: String, onReady: (File) -> Unit) {
+    fun exportPdf(docId: String, options: PdfExportOptions = currentPdfOptions(), onReady: (File) -> Unit) {
         val d = doc(docId) ?: return
         if (d.pages.isEmpty()) return
         val q = exportQuality
-        val ps = pdfPageSize
-        val margin = pdfAddMargin
         viewModelScope.launch {
-            busy = "Đang tạo PDF (${ps.label} · ${q.label})…"
-            val file = store.exportPdf(d, q, ps, margin)
+            val pwdTag = if (options.password.isNotEmpty()) " · Khóa MK" else ""
+            busy = "Đang tạo PDF (${options.pageSize.label} · ${q.label}$pwdTag)…"
+            val file = store.exportPdf(d, q, options)
             busy = null
             if (file != null) onReady(file)
         }
@@ -900,6 +1274,30 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             val files = store.exportImages(d, q)
             busy = null
             if (files.isNotEmpty()) onReady(files)
+        }
+    }
+
+    fun exportLongImage(docId: String, onReady: (File) -> Unit) {
+        val d = doc(docId) ?: return
+        if (d.pages.isEmpty()) return
+        val q = exportQuality
+        viewModelScope.launch {
+            busy = "Đang nối ${d.pages.size} trang thành 1 ảnh dài…"
+            val file = store.exportLongImage(d, q)
+            busy = null
+            if (file != null) onReady(file)
+        }
+    }
+
+    fun saveToGallery(docId: String, onDone: (Int) -> Unit) {
+        val d = doc(docId) ?: return
+        if (d.pages.isEmpty()) return
+        val q = exportQuality
+        viewModelScope.launch {
+            busy = "Đang lưu ${d.pages.size} ảnh vào Thư viện…"
+            val count = store.saveImagesToGallery(d, q)
+            busy = null
+            onDone(count)
         }
     }
 

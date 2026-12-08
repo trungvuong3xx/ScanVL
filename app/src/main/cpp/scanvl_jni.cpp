@@ -115,7 +115,7 @@ Java_com_scanvl_app_nativecore_ScanVlNative_nativeDetectBitmap(
 
 JNIEXPORT jboolean JNICALL
 Java_com_scanvl_app_nativecore_ScanVlNative_nativeEnhanceBitmap(
-    JNIEnv* env, jobject /*thiz*/, jobject bitmap, jint filterMode
+    JNIEnv* env, jobject /*thiz*/, jobject bitmap, jint filterMode, jint brightness, jint contrast, jint detail
 ) {
     if (!bitmap) return JNI_FALSE;
     AndroidBitmapInfo info;
@@ -130,10 +130,46 @@ Java_com_scanvl_app_nativecore_ScanVlNative_nativeEnhanceBitmap(
         static_cast<int>(info.width),
         static_cast<int>(info.height),
         static_cast<int>(info.stride),
-        filterMode
+        filterMode,
+        brightness,
+        contrast,
+        detail
     );
     AndroidBitmap_unlockPixels(env, bitmap);
     return JNI_TRUE;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_scanvl_app_nativecore_ScanVlNative_nativeInpaintMaskBitmap(
+    JNIEnv* env, jobject /*thiz*/, jobject bitmap, jbyteArray maskArr, jint maskW, jint maskH
+) {
+    if (!bitmap || !maskArr || maskW <= 0 || maskH <= 0) return JNI_FALSE;
+    if (env->GetArrayLength(maskArr) < maskW * maskH) return JNI_FALSE;
+
+    AndroidBitmapInfo info;
+    if (AndroidBitmap_getInfo(env, bitmap, &info) != ANDROID_BITMAP_RESULT_SUCCESS) return JNI_FALSE;
+    if (info.format != ANDROID_BITMAP_FORMAT_RGBA_8888) return JNI_FALSE;
+
+    jbyte* maskPtr = env->GetByteArrayElements(maskArr, nullptr);
+    if (!maskPtr) return JNI_FALSE;
+
+    void* pixels = nullptr;
+    bool ok = false;
+    if (AndroidBitmap_lockPixels(env, bitmap, &pixels) == ANDROID_BITMAP_RESULT_SUCCESS && pixels) {
+        scanvl::inpaintMaskRgba(
+            static_cast<uint8_t*>(pixels),
+            static_cast<int>(info.width),
+            static_cast<int>(info.height),
+            static_cast<int>(info.stride),
+            reinterpret_cast<const uint8_t*>(maskPtr),
+            maskW,
+            maskH
+        );
+        AndroidBitmap_unlockPixels(env, bitmap);
+        ok = true;
+    }
+    env->ReleaseByteArrayElements(maskArr, maskPtr, JNI_ABORT);
+    return ok ? JNI_TRUE : JNI_FALSE;
 }
 
 JNIEXPORT jboolean JNICALL

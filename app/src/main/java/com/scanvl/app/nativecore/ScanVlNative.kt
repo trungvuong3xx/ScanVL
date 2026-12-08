@@ -95,15 +95,29 @@ object ScanVlNative {
         return parseNeuralOutput(out)
     }
 
-    fun enhanceBitmapNative(bitmap: Bitmap, filter: DocumentFilter): Boolean {
+    fun enhanceBitmapNative(
+        bitmap: Bitmap,
+        filter: DocumentFilter,
+        brightness: Int = 0,
+        contrast: Int = 0,
+        detail: Int = 50
+    ): Boolean {
         if (!isLibraryLoaded || bitmap.config != Bitmap.Config.ARGB_8888 || !bitmap.isMutable) return false
         val mode = when (filter) {
             DocumentFilter.ORIGINAL -> 0
             DocumentFilter.DOCUMENT -> 1
             DocumentFilter.GRAYSCALE -> 2
             DocumentFilter.BW -> 3
+            DocumentFilter.LIGHTEN -> 4
+            DocumentFilter.SUPER -> 5
         }
-        return nativeEnhanceBitmap(bitmap, mode)
+        return nativeEnhanceBitmap(bitmap, mode, brightness, contrast, detail)
+    }
+
+    fun inpaintMaskNative(bitmap: Bitmap, mask: ByteArray, maskW: Int, maskH: Int): Boolean {
+        if (!isLibraryLoaded || bitmap.config != Bitmap.Config.ARGB_8888 || !bitmap.isMutable) return false
+        if (mask.size < maskW * maskH || maskW <= 0 || maskH <= 0) return false
+        return nativeInpaintMaskBitmap(bitmap, mask, maskW, maskH)
     }
 
     fun warpPerspectiveNative(src: Bitmap, dst: Bitmap, hMat: DoubleArray): Boolean {
@@ -183,7 +197,12 @@ object ScanVlNative {
     ): Boolean
 
     private external fun nativeDetectBitmap(bitmap: Bitmap, outResult: FloatArray): Boolean
-    private external fun nativeEnhanceBitmap(bitmap: Bitmap, filterMode: Int): Boolean
+    private external fun nativeEnhanceBitmap(
+        bitmap: Bitmap, filterMode: Int, brightness: Int, contrast: Int, detail: Int
+    ): Boolean
+    private external fun nativeInpaintMaskBitmap(
+        bitmap: Bitmap, mask: ByteArray, maskW: Int, maskH: Int
+    ): Boolean
     private external fun nativeWarpPerspectiveBitmap(src: Bitmap, dst: Bitmap, hMat: DoubleArray): Boolean
     private external fun nativeWarpMeshBitmap(
         src: Bitmap, dst: Bitmap,

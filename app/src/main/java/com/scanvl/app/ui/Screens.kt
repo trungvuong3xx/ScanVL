@@ -1,5 +1,6 @@
 package com.scanvl.app.ui
 
+import android.net.Uri
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
@@ -47,8 +48,12 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Badge
@@ -56,6 +61,8 @@ import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilledTonalIconButton
@@ -67,6 +74,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Slider
 import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
@@ -115,15 +123,25 @@ import com.scanvl.app.R
 import com.scanvl.app.camera.CameraScannerScreen
 import com.scanvl.app.camera.DocumentCornersNorm
 import com.scanvl.app.camera.ManualCropDialog
+import com.scanvl.app.camera.NormPoint
 import com.scanvl.app.data.CameraScanTab
 import com.scanvl.app.data.CapturedPhoto
+import com.scanvl.app.data.DocFolder
+import com.scanvl.app.data.DocSortMode
 import com.scanvl.app.data.DocumentFilter
 import com.scanvl.app.data.DocumentStore
 import com.scanvl.app.data.ExportQuality
+import com.scanvl.app.data.ImageAdjustments
+import com.scanvl.app.data.MarkupStroke
+import com.scanvl.app.data.PdfExportOptions
+import com.scanvl.app.data.PdfOrientation
 import com.scanvl.app.data.PdfPageSize
 import com.scanvl.app.data.QuickSendAction
+import com.scanvl.app.data.SavedSignature
 import com.scanvl.app.data.ScanDoc
 import com.scanvl.app.data.ScanPage
+import com.scanvl.app.data.SignaturePlacement
+import com.scanvl.app.data.WatermarkSpec
 import kotlinx.coroutines.launch
 import sh.calvin.reorderable.ReorderableItem
 import sh.calvin.reorderable.rememberReorderableLazyListState
@@ -132,17 +150,20 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import kotlin.math.ceil
+import kotlin.math.roundToInt
 
 private enum class HomeTab { DOCS, TRASH }
 
 // =====================================================================
-// Gốc ứng dụng: Luồng 3 bước (Scan → Xem lại/chỉnh nhanh → Gửi)
+// Gốc ứng dụng: Luồng 3 bước (Scan → Xem lại/chỉnh sửa Pro → Gửi 1 chạm)
 // =====================================================================
 @Composable
 fun ScanVLApp(
     vm: AppViewModel,
-    onSendPdf: (String) -> Unit,
-    onSendImages: (String) -> Unit
+    onSendPdf: (String, PdfExportOptions) -> Unit,
+    onSendImages: (String) -> Unit,
+    onSendLongImage: (String) -> Unit,
+    onShareText: (String) -> Unit
 ) {
     val snackbar = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
@@ -158,7 +179,7 @@ fun ScanVLApp(
             onFinishAndSend = { action, onlyPhotoId ->
                 vm.finishCameraSession(action = action, onlyPhotoId = onlyPhotoId) { newDocId, doneAction ->
                     when (doneAction) {
-                        QuickSendAction.SEND_PDF -> onSendPdf(newDocId)
+                        QuickSendAction.SEND_PDF -> onSendPdf(newDocId, vm.currentPdfOptions())
                         QuickSendAction.SEND_IMAGES -> onSendImages(newDocId)
                         QuickSendAction.NONE -> Unit
                     }
@@ -166,6 +187,13 @@ fun ScanVLApp(
             }
         )
         return
+    }
+
+    fun showToast(message: String) {
+        scope.launch {
+            snackbar.currentSnackbarData?.dismiss()
+            snackbar.showSnackbar(message = message, duration = SnackbarDuration.Short)
+        }
     }
 
     fun showUndo(message: String, onUndo: () -> Unit) {
@@ -183,7 +211,7 @@ fun ScanVLApp(
     val openDoc = vm.doc(vm.openDocId)?.takeIf { !it.isInTrash }
     BackHandler(enabled = openDoc != null) { vm.selectDoc(null) }
 
-    // U3: Trình chọn ảnh từ Thư viện (Android Photo Picker — 0 quyền bộ nhớ!)
+    // Trình chọn ảnh từ Thư viện (Android Photo Picker — 0 quyền bộ nhớ!)
     val homeImportLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.PickMultipleVisualMedia(maxItems = 20)
     ) { uris ->
@@ -201,6 +229,8 @@ fun ScanVLApp(
             snackbar = snackbar,
             onScanSingle = { vm.openCamera(CameraScanTab.SINGLE, null) },
             onScanBatch = { vm.openCamera(CameraScanTab.BATCH, null) },
+            onScanIdCard = { vm.openCamera(CameraScanTab.ID_CARD, null) },
+            onScanBook = { vm.openCamera(CameraScanTab.BOOK, null) },
             onImportImages = {
                 homeImportLauncher.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
             },
@@ -213,8 +243,9 @@ fun ScanVLApp(
                     }
                 }
             },
-            onSendPdf = { onSendPdf(it.id) },
-            onSendImages = { onSendImages(it.id) }
+            onSendPdf = { onSendPdf(it.id, vm.currentPdfOptions()) },
+            onSendImages = { onSendImages(it.id) },
+            onShowToast = ::showToast
         )
     } else {
         EditorScreen(
@@ -222,9 +253,13 @@ fun ScanVLApp(
             busy = vm.busy,
             quality = vm.exportQuality,
             pdfPageSize = vm.pdfPageSize,
+            pdfOrientation = vm.pdfOrientation,
             pdfAddMargin = vm.pdfAddMargin,
+            pdfShowPageNumbers = vm.pdfShowPageNumbers,
             canUndo = vm.canUndo,
             canRedo = vm.canRedo,
+            savedSignatures = vm.signatures,
+            signatureDir = vm.store.signaturesDir(),
             snackbar = snackbar,
             fileOf = { page -> vm.store.pageFile(openDoc.id, page) },
             rawFileOf = { page -> vm.store.rawPageFile(openDoc.id, page) },
@@ -234,7 +269,9 @@ fun ScanVLApp(
             onRedo = { vm.redo() },
             onQualityChange = { vm.updateQuality(it) },
             onPdfPageSizeChange = { vm.updatePdfPageSize(it) },
+            onPdfOrientationChange = { vm.updatePdfOrientation(it) },
             onTogglePdfMargin = { vm.togglePdfAddMargin() },
+            onTogglePdfPageNumbers = { vm.togglePdfPageNumbers() },
             onAddPages = { vm.openCamera(CameraScanTab.BATCH, openDoc.id) },
             onImportMoreImages = {
                 docImportLauncher.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
@@ -243,12 +280,30 @@ fun ScanVLApp(
             onUpdatePageCorners = { pageId, corners -> vm.updateSavedPageCorners(openDoc.id, pageId, corners) },
             onApplyPageFilter = { pageId, filter -> vm.applySavedPageFilter(openDoc.id, pageId, filter) },
             onApplyFilterToAll = { filter -> vm.applyFilterToAllSavedPages(openDoc.id, filter) },
+            onUpdatePageAdjustments = { pageId, adj -> vm.updateSavedPageAdjustments(openDoc.id, pageId, adj) },
+            onUpdatePageMarkups = { pageId, strokes -> vm.updateSavedPageMarkups(openDoc.id, pageId, strokes) },
+            onUpdatePageSignatures = { pageId, sigs -> vm.updateSavedPageSignatures(openDoc.id, pageId, sigs) },
+            onCreateHandwrittenSignature = { strokes, color, cb -> vm.createHandwrittenSignature(strokes, color, cb) },
+            onImportSignatureUri = { uri, tint, cb -> vm.importSignatureFromUri(uri, tint, cb) },
+            onDeleteSavedSignature = { vm.deleteSavedSignature(it) },
+            onApplyPageWatermark = { pageId, wm -> vm.applySavedPageWatermark(openDoc.id, pageId, wm) },
+            onApplyWatermarkAll = { wm -> vm.applyWatermarkToAllSavedPages(openDoc.id, wm) },
+            onRunOcr = { pageId, cb -> vm.runOcrOnPage(openDoc.id, pageId, cb) },
+            onShareText = onShareText,
+            onUpdatePageNote = { pageId, note -> vm.updatePageNote(openDoc.id, pageId, note) },
+            onDuplicatePage = { pageId ->
+                vm.duplicatePage(openDoc.id, pageId)
+                showToast("Đã nhân bản trang")
+            },
+            onExtractPage = { pageId ->
+                vm.extractPageToNewDoc(openDoc.id, pageId) {
+                    showToast("Đã tách trang sang tài liệu mới")
+                }
+            },
             onToggleCurvedDewarp = { pageId -> vm.toggleSavedPageCurvedDewarp(openDoc.id, pageId) },
             onAutoOrientPage = { pageId ->
                 vm.autoOrientSavedPage(openDoc.id, pageId) { delta ->
-                    if (delta == 0) {
-                        scope.launch { snackbar.showSnackbar("Trang đã đúng chiều đọc", duration = SnackbarDuration.Short) }
-                    }
+                    if (delta == 0) showToast("Trang đã đúng chiều đọc")
                 }
             },
             onTrashDoc = {
@@ -265,8 +320,14 @@ fun ScanVLApp(
                 }
             },
             onMove = { from, to -> vm.movePage(openDoc.id, from, to) },
-            onSendPdf = { onSendPdf(openDoc.id) },
-            onSendImages = { onSendImages(openDoc.id) }
+            onSendPdf = { opts -> onSendPdf(openDoc.id, opts) },
+            onSendImages = { onSendImages(openDoc.id) },
+            onSendLongImage = { onSendLongImage(openDoc.id) },
+            onSaveGallery = {
+                vm.saveToGallery(openDoc.id) { count ->
+                    showToast(if (count > 0) "Đã lưu $count ảnh vào Thư viện (Pictures/ScanVL)" else "Không thể lưu ảnh")
+                }
+            }
         )
     }
 
@@ -283,97 +344,185 @@ fun ScanVLApp(
 }
 
 // =====================================================================
-// MÀN HÌNH TÀI LIỆU & THÙNG RÁC 30 NGÀY (TỐI GIẢN, THOÁNG ĐÃNG)
+// MÀN HÌNH CHÍNH: THƯ MỤC + TÌM TOÀN VĂN OCR + SẮP XẾP + CHỌN NHIỀU (GHÉP DOC)
 // =====================================================================
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
 @Composable
 private fun HomeScreen(
     vm: AppViewModel,
     snackbar: SnackbarHostState,
     onScanSingle: () -> Unit,
     onScanBatch: () -> Unit,
+    onScanIdCard: () -> Unit,
+    onScanBook: () -> Unit,
     onImportImages: () -> Unit,
     onOpen: (ScanDoc) -> Unit,
     onRename: (ScanDoc) -> Unit,
     onTrash: (ScanDoc) -> Unit,
     onSendPdf: (ScanDoc) -> Unit,
-    onSendImages: (ScanDoc) -> Unit
+    onSendImages: (ScanDoc) -> Unit,
+    onShowToast: (String) -> Unit
 ) {
     var tab by remember { mutableStateOf(HomeTab.DOCS) }
     var searchOpen by remember { mutableStateOf(false) }
+    var showSortMenu by remember { mutableStateOf(false) }
+    var selectedDocIds by remember { mutableStateOf<Set<String>>(emptySet()) }
+    var showCreateFolder by remember { mutableStateOf(false) }
+    var editingFolder by remember { mutableStateOf<DocFolder?>(null) }
+    var showMoveFolderDialog by remember { mutableStateOf(false) }
+    var showMergeDialog by remember { mutableStateOf(false) }
+
+    val selectionMode = selectedDocIds.isNotEmpty()
     val dateFormat = remember { SimpleDateFormat("dd/MM HH:mm", Locale.getDefault()) }
 
-    val activeDocs = remember(vm.docs, vm.searchQuery) {
+    BackHandler(enabled = selectionMode) { selectedDocIds = emptySet() }
+
+    val activeDocs = remember(vm.docs, vm.searchQuery, vm.selectedFolderId, vm.sortMode) {
         val q = vm.searchQuery.trim()
-        vm.docs.filter { !it.isInTrash && (q.isEmpty() || it.title.contains(q, ignoreCase = true)) }
+        val folderFilter = vm.selectedFolderId
+        val filtered = vm.docs.filter { doc ->
+            if (doc.isInTrash) return@filter false
+            if (folderFilter != null && doc.folderId != folderFilter) return@filter false
+            if (q.isEmpty()) return@filter true
+            doc.title.contains(q, ignoreCase = true) ||
+                doc.pages.any { p ->
+                    (p.ocrText?.contains(q, ignoreCase = true) == true) ||
+                        (p.note?.contains(q, ignoreCase = true) == true)
+                }
+        }
+        when (vm.sortMode) {
+            DocSortMode.NEWEST -> filtered.sortedByDescending { it.createdAt }
+            DocSortMode.OLDEST -> filtered.sortedBy { it.createdAt }
+            DocSortMode.NAME_AZ -> filtered.sortedBy { it.title.lowercase(Locale.getDefault()) }
+            DocSortMode.MOST_PAGES -> filtered.sortedByDescending { it.pages.size }
+        }
     }
     val trashDocs = remember(vm.docs) { vm.docs.filter { it.isInTrash } }
 
     Scaffold(
         topBar = {
-            TopAppBar(
-                title = {
-                    Text(
-                        if (tab == HomeTab.DOCS) "ScanVL" else "Thùng rác (30 ngày)",
-                        fontWeight = FontWeight.Bold
-                    )
-                },
-                actions = {
-                    if (tab == HomeTab.DOCS) {
-                        IconButton(onClick = onImportImages) {
-                            Icon(
-                                painter = painterResource(R.drawable.ic_image),
-                                contentDescription = "Nhập ảnh từ Thư viện",
-                                modifier = Modifier.size(22.dp)
-                            )
+            if (selectionMode) {
+                TopAppBar(
+                    navigationIcon = {
+                        IconButton(onClick = { selectedDocIds = emptySet() }) {
+                            Icon(Icons.Default.Close, contentDescription = "Hủy chọn")
                         }
-                        IconButton(onClick = {
-                            if (searchOpen) {
-                                vm.searchQuery = ""
-                                searchOpen = false
-                            } else {
-                                searchOpen = true
+                    },
+                    title = { Text("Đã chọn ${selectedDocIds.size}", fontWeight = FontWeight.Bold) },
+                    actions = {
+                        if (selectedDocIds.size >= 2) {
+                            TextButton(onClick = { showMergeDialog = true }) {
+                                Text("Ghép tài liệu", fontWeight = FontWeight.Bold)
                             }
-                        }) {
-                            Icon(
-                                if (searchOpen) Icons.Default.Close else Icons.Default.Search,
-                                contentDescription = "Tìm tài liệu"
-                            )
                         }
-                        FilterChip(
-                            selected = vm.autoLaunchCamera,
-                            onClick = { vm.toggleAutoLaunchCamera() },
-                            label = { Text("Mở thẳng Cam", style = MaterialTheme.typography.labelSmall) },
-                            leadingIcon = {
-                                Icon(
-                                    painter = painterResource(R.drawable.ic_camera),
-                                    contentDescription = null,
-                                    modifier = Modifier.size(15.dp)
-                                )
-                            },
-                            modifier = Modifier.padding(end = 10.dp)
-                        )
-                    } else if (trashDocs.isNotEmpty()) {
-                        TextButton(onClick = { vm.emptyTrash() }) {
+                        IconButton(onClick = { showMoveFolderDialog = true }) {
+                            Icon(painter = painterResource(R.drawable.ic_folder), contentDescription = "Chuyển thư mục", modifier = Modifier.size(20.dp))
+                        }
+                        IconButton(
+                            onClick = {
+                                val ids = selectedDocIds.toList()
+                                selectedDocIds = emptySet()
+                                ids.forEach { vm.moveToTrash(it) }
+                                onShowToast("Đã chuyển ${ids.size} tài liệu vào Thùng rác")
+                            }
+                        ) {
                             Icon(
-                                painter = painterResource(R.drawable.ic_delete_forever),
-                                contentDescription = null,
+                                painter = painterResource(R.drawable.ic_delete),
+                                contentDescription = "Xóa đã chọn",
                                 tint = MaterialTheme.colorScheme.error,
-                                modifier = Modifier.size(18.dp)
+                                modifier = Modifier.size(20.dp)
                             )
-                            Spacer(Modifier.width(4.dp))
-                            Text("Dọn sạch", color = MaterialTheme.colorScheme.error)
                         }
                     }
-                }
-            )
+                )
+            } else {
+                TopAppBar(
+                    title = {
+                        Text(
+                            if (tab == HomeTab.DOCS) "ScanVL" else "Thùng rác (30 ngày)",
+                            fontWeight = FontWeight.Bold
+                        )
+                    },
+                    actions = {
+                        if (tab == HomeTab.DOCS) {
+                            IconButton(onClick = onImportImages) {
+                                Icon(
+                                    painter = painterResource(R.drawable.ic_image),
+                                    contentDescription = "Nhập ảnh từ Thư viện",
+                                    modifier = Modifier.size(22.dp)
+                                )
+                            }
+                            IconButton(onClick = {
+                                if (searchOpen) {
+                                    vm.searchQuery = ""
+                                    searchOpen = false
+                                } else {
+                                    searchOpen = true
+                                }
+                            }) {
+                                Icon(
+                                    if (searchOpen) Icons.Default.Close else Icons.Default.Search,
+                                    contentDescription = "Tìm tài liệu & chữ OCR"
+                                )
+                            }
+                            Box {
+                                IconButton(onClick = { showSortMenu = true }) {
+                                    Icon(Icons.Default.MoreVert, contentDescription = "Tùy chọn & Sắp xếp")
+                                }
+                                DropdownMenu(expanded = showSortMenu, onDismissRequest = { showSortMenu = false }) {
+                                    DropdownMenuItem(
+                                        text = { Text("Quét CCCD / Thẻ 2 mặt (A4)") },
+                                        onClick = { showSortMenu = false; onScanIdCard() }
+                                    )
+                                    DropdownMenuItem(
+                                        text = { Text("Quét Sách mở 2 trang") },
+                                        onClick = { showSortMenu = false; onScanBook() }
+                                    )
+                                    DropdownMenuItem(
+                                        text = { Text(if (vm.autoLaunchCamera) "Mở thẳng Camera: Bật ✓" else "Mở thẳng Camera: Tắt") },
+                                        onClick = { showSortMenu = false; vm.toggleAutoLaunchCamera() }
+                                    )
+                                    DocSortMode.entries.forEach { mode ->
+                                        DropdownMenuItem(
+                                            text = {
+                                                Text(
+                                                    text = "Sắp xếp: ${mode.label}" + if (vm.sortMode == mode) " ✓" else "",
+                                                    fontWeight = if (vm.sortMode == mode) FontWeight.Bold else FontWeight.Normal
+                                                )
+                                            },
+                                            onClick = {
+                                                vm.sortMode = mode
+                                                showSortMenu = false
+                                            }
+                                        )
+                                    }
+                                }
+                            }
+                        } else if (trashDocs.isNotEmpty()) {
+                            TextButton(onClick = { vm.emptyTrash() }) {
+                                Icon(
+                                    painter = painterResource(R.drawable.ic_delete_forever),
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.error,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Spacer(Modifier.width(4.dp))
+                                Text("Dọn sạch", color = MaterialTheme.colorScheme.error)
+                            }
+                        }
+                    }
+                )
+            }
         },
         snackbarHost = { SnackbarHost(snackbar) },
         bottomBar = {
             HomeBottomBar(
                 tab = tab,
                 trashCount = trashDocs.size,
-                onSelectTab = { tab = it },
+                onSelectTab = {
+                    selectedDocIds = emptySet()
+                    tab = it
+                },
                 onScanSingle = onScanSingle,
                 onScanBatch = onScanBatch
             )
@@ -387,7 +536,7 @@ private fun HomeScreen(
                     OutlinedTextField(
                         value = vm.searchQuery,
                         onValueChange = { vm.searchQuery = it },
-                        placeholder = { Text("Tìm tài liệu…") },
+                        placeholder = { Text("Tìm tên tài liệu, chữ OCR, ghi chú…") },
                         leadingIcon = { Icon(Icons.Default.Search, contentDescription = null) },
                         trailingIcon = {
                             if (vm.searchQuery.isNotEmpty()) {
@@ -404,16 +553,82 @@ private fun HomeScreen(
                     )
                 }
 
+                // Thanh Thư mục (Folders) + Phím tắt quét CCCD / Sách gọn gàng
+                LazyRow(
+                    modifier = Modifier.fillMaxWidth(),
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    item {
+                        FilterChip(
+                            selected = vm.selectedFolderId == null,
+                            onClick = { vm.selectedFolderId = null },
+                            label = { Text("Tất cả", style = MaterialTheme.typography.labelMedium) }
+                        )
+                    }
+                    items(vm.folders, key = { it.id }) { folder ->
+                        val selected = vm.selectedFolderId == folder.id
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = if (selected) MaterialTheme.colorScheme.secondaryContainer else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f),
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(10.dp))
+                                .combinedClickable(
+                                    onClick = { vm.selectedFolderId = if (selected) null else folder.id },
+                                    onLongClick = { editingFolder = folder }
+                                )
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(
+                                    painter = painterResource(R.drawable.ic_folder),
+                                    contentDescription = null,
+                                    tint = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.size(15.dp)
+                                )
+                                Spacer(Modifier.width(5.dp))
+                                Text(
+                                    text = folder.name,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium
+                                )
+                            }
+                        }
+                    }
+                    item {
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(10.dp))
+                                .clickable { showCreateFolder = true }
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(15.dp))
+                                Spacer(Modifier.width(3.dp))
+                                Text("Thư mục", style = MaterialTheme.typography.labelMedium)
+                            }
+                        }
+                    }
+                }
+
                 when {
                     !vm.loaded -> Unit
                     activeDocs.isEmpty() -> EmptyStateView(
-                        hasSearch = vm.searchQuery.isNotBlank(),
+                        hasSearch = vm.searchQuery.isNotBlank() || vm.selectedFolderId != null,
                         onScanBatch = onScanBatch,
+                        onScanIdCard = onScanIdCard,
                         onImportImages = onImportImages
                     )
                     else -> LazyVerticalGrid(
                         columns = GridCells.Fixed(2),
-                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
+                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
                         horizontalArrangement = Arrangement.spacedBy(12.dp),
                         verticalArrangement = Arrangement.spacedBy(12.dp),
                         modifier = Modifier.fillMaxSize()
@@ -423,13 +638,26 @@ private fun HomeScreen(
                             val thumbFile = remember(doc.id, firstPage?.fileName) {
                                 firstPage?.let { vm.store.pageFile(doc.id, it) }
                             }
+                            val isSelected = doc.id in selectedDocIds
+                            val hasOcr = remember(doc.pages) { doc.pages.any { !it.ocrText.isNullOrBlank() } }
                             DocGridCard(
                                 doc = doc,
                                 formattedDate = remember(doc.createdAt) { dateFormat.format(Date(doc.createdAt)) },
                                 thumbFile = thumbFile,
                                 thumbRotation = firstPage?.rotation ?: 0,
                                 thumbCacheKey = firstPage?.let { "${it.id}_${it.revision}" },
-                                onOpen = { onOpen(doc) },
+                                isSelected = isSelected,
+                                hasOcr = hasOcr,
+                                onOpen = {
+                                    if (selectionMode) {
+                                        selectedDocIds = if (isSelected) selectedDocIds - doc.id else selectedDocIds + doc.id
+                                    } else {
+                                        onOpen(doc)
+                                    }
+                                },
+                                onLongSelect = {
+                                    selectedDocIds = if (isSelected) selectedDocIds - doc.id else selectedDocIds + doc.id
+                                },
                                 onRename = { onRename(doc) },
                                 onTrash = { onTrash(doc) },
                                 onSendPdf = { onSendPdf(doc) },
@@ -448,6 +676,66 @@ private fun HomeScreen(
             }
         }
     }
+
+    if (showCreateFolder) {
+        FolderInputDialog(
+            title = "Tạo thư mục mới",
+            onDismiss = { showCreateFolder = false },
+            onConfirm = { name ->
+                vm.createFolder(name)
+                showCreateFolder = false
+            }
+        )
+    }
+
+    editingFolder?.let { folder ->
+        FolderInputDialog(
+            title = "Chỉnh sửa thư mục",
+            initialName = folder.name,
+            onDismiss = { editingFolder = null },
+            onConfirm = { newName ->
+                vm.renameFolder(folder.id, newName)
+                editingFolder = null
+            },
+            onDelete = {
+                vm.deleteFolder(folder.id)
+                editingFolder = null
+                onShowToast("Đã xóa thư mục \"${folder.name}\"")
+            }
+        )
+    }
+
+    if (showMoveFolderDialog) {
+        MoveToFolderDialog(
+            folders = vm.folders,
+            onDismiss = { showMoveFolderDialog = false },
+            onSelectFolder = { folderId ->
+                val count = selectedDocIds.size
+                vm.moveDocsToFolder(selectedDocIds, folderId)
+                selectedDocIds = emptySet()
+                showMoveFolderDialog = false
+                onShowToast("Đã chuyển $count tài liệu")
+            }
+        )
+    }
+
+    if (showMergeDialog) {
+        val orderedIds = activeDocs.filter { it.id in selectedDocIds }.map { it.id }
+        val firstTitle = activeDocs.firstOrNull { it.id in selectedDocIds }?.title ?: "Tài liệu"
+        MergeDocsDialog(
+            count = orderedIds.size,
+            defaultTitle = "Gộp $firstTitle",
+            onDismiss = { showMergeDialog = false },
+            onConfirm = { mergedTitle ->
+                showMergeDialog = false
+                selectedDocIds = emptySet()
+                vm.mergeDocs(orderedIds, mergedTitle) { newId ->
+                    onShowToast("Đã ghép xong \"$mergedTitle\"")
+                    vm.selectDoc(newId)
+                }
+            }
+        )
+    }
 }
 
 @OptIn(ExperimentalFoundationApi::class)
@@ -458,7 +746,10 @@ private fun DocGridCard(
     thumbFile: File?,
     thumbRotation: Int,
     thumbCacheKey: String? = null,
+    isSelected: Boolean = false,
+    hasOcr: Boolean = false,
     onOpen: () -> Unit,
+    onLongSelect: () -> Unit,
     onRename: () -> Unit,
     onTrash: () -> Unit,
     onSendPdf: () -> Unit,
@@ -466,11 +757,16 @@ private fun DocGridCard(
 ) {
     Card(
         shape = RoundedCornerShape(20.dp),
-        elevation = CardDefaults.cardElevation(defaultElevation = 2.dp),
+        elevation = CardDefaults.cardElevation(defaultElevation = if (isSelected) 6.dp else 2.dp),
         modifier = Modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(20.dp))
-            .combinedClickable(onClick = onOpen, onLongClick = onRename)
+            .border(
+                width = if (isSelected) 2.5.dp else 0.dp,
+                color = if (isSelected) MaterialTheme.colorScheme.primary else Color.Transparent,
+                shape = RoundedCornerShape(20.dp)
+            )
+            .combinedClickable(onClick = onOpen, onLongClick = onLongSelect)
     ) {
         Column {
             Box(
@@ -496,6 +792,31 @@ private fun DocGridCard(
                         style = MaterialTheme.typography.labelSmall,
                         modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
                     )
+                }
+                if (isSelected) {
+                    Surface(
+                        shape = CircleShape,
+                        color = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.align(Alignment.TopEnd).padding(6.dp).size(24.dp)
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(Icons.Default.Check, contentDescription = null, tint = Color.White, modifier = Modifier.size(16.dp))
+                        }
+                    }
+                } else if (hasOcr) {
+                    Surface(
+                        shape = RoundedCornerShape(6.dp),
+                        color = Color(0xCC00897B),
+                        modifier = Modifier.align(Alignment.TopEnd).padding(6.dp)
+                    ) {
+                        Text(
+                            "OCR",
+                            color = Color.White,
+                            fontSize = 9.sp,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp)
+                        )
+                    }
                 }
             }
 
@@ -720,13 +1041,14 @@ private fun TrashListView(
 private fun EmptyStateView(
     hasSearch: Boolean,
     onScanBatch: () -> Unit,
+    onScanIdCard: () -> Unit,
     onImportImages: () -> Unit
 ) {
     Box(Modifier.fillMaxSize().padding(32.dp), contentAlignment = Alignment.Center) {
         Column(horizontalAlignment = Alignment.CenterHorizontally) {
             Text(
                 if (hasSearch) "Không tìm thấy tài liệu phù hợp."
-                else "Chưa có tài liệu nào.\nBấm Scan để chụp hoặc nhập ảnh từ thư viện.",
+                else "Chưa có tài liệu nào.\nQuét tài liệu, ghép CCCD 2 mặt, sách 2 trang hoặc nhập ảnh có sẵn.",
                 style = MaterialTheme.typography.bodyLarge,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 textAlign = TextAlign.Center
@@ -745,13 +1067,17 @@ private fun EmptyStateView(
                         Text("Nhập ảnh")
                     }
                 }
+                Spacer(Modifier.height(8.dp))
+                TextButton(onClick = onScanIdCard) {
+                    Text("Quét CCCD / Thẻ 2 mặt chuẩn A4 →")
+                }
             }
         }
     }
 }
 
 // =====================================================================
-// MÀN HÌNH XEM LẠI / CHỈNH SỬA KHÔNG PHÁ HỦY (U3, U5, U6, U8) → GỬI 1 CHẠM
+// MÀN HÌNH CHỈNH SỬA PRO KHÔNG PHÁ HỦY → XUẤT PDF PRO / ẢNH / ẢNH DÀI / THƯ VIỆN
 // =====================================================================
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -760,9 +1086,13 @@ private fun EditorScreen(
     busy: String?,
     quality: ExportQuality,
     pdfPageSize: PdfPageSize,
+    pdfOrientation: PdfOrientation,
     pdfAddMargin: Boolean,
+    pdfShowPageNumbers: Boolean,
     canUndo: Boolean,
     canRedo: Boolean,
+    savedSignatures: List<SavedSignature>,
+    signatureDir: File,
     snackbar: SnackbarHostState,
     fileOf: (ScanPage) -> File,
     rawFileOf: (ScanPage) -> File?,
@@ -772,21 +1102,38 @@ private fun EditorScreen(
     onRedo: () -> Unit,
     onQualityChange: (ExportQuality) -> Unit,
     onPdfPageSizeChange: (PdfPageSize) -> Unit,
+    onPdfOrientationChange: (PdfOrientation) -> Unit,
     onTogglePdfMargin: () -> Unit,
+    onTogglePdfPageNumbers: () -> Unit,
     onAddPages: () -> Unit,
     onImportMoreImages: () -> Unit,
     onRetakePage: (String) -> Unit,
     onUpdatePageCorners: (String, DocumentCornersNorm) -> Unit,
     onApplyPageFilter: (String, DocumentFilter) -> Unit,
     onApplyFilterToAll: (DocumentFilter) -> Unit,
+    onUpdatePageAdjustments: (String, ImageAdjustments) -> Unit,
+    onUpdatePageMarkups: (String, List<MarkupStroke>) -> Unit,
+    onUpdatePageSignatures: (String, List<SignaturePlacement>) -> Unit,
+    onCreateHandwrittenSignature: (List<List<NormPoint>>, Int, (SavedSignature?) -> Unit) -> Unit,
+    onImportSignatureUri: (Uri, Int?, (SavedSignature?) -> Unit) -> Unit,
+    onDeleteSavedSignature: (SavedSignature) -> Unit,
+    onApplyPageWatermark: (String, WatermarkSpec?) -> Unit,
+    onApplyWatermarkAll: (WatermarkSpec?) -> Unit,
+    onRunOcr: (String, (String, String?) -> Unit) -> Unit,
+    onShareText: (String) -> Unit,
+    onUpdatePageNote: (String, String) -> Unit,
+    onDuplicatePage: (String) -> Unit,
+    onExtractPage: (String) -> Unit,
     onToggleCurvedDewarp: (String) -> Unit,
     onAutoOrientPage: (String) -> Unit,
     onTrashDoc: () -> Unit,
     onRotate: (String) -> Unit,
     onDeletePage: (String) -> Unit,
     onMove: (Int, Int) -> Unit,
-    onSendPdf: () -> Unit,
-    onSendImages: () -> Unit
+    onSendPdf: (PdfExportOptions) -> Unit,
+    onSendImages: () -> Unit,
+    onSendLongImage: () -> Unit,
+    onSaveGallery: () -> Unit
 ) {
     val context = LocalContext.current
     val haptic = LocalHapticFeedback.current
@@ -805,6 +1152,24 @@ private fun EditorScreen(
     }
 
     var editingCropPage by remember { mutableStateOf<ScanPage?>(null) }
+    var markupTargetPage by remember { mutableStateOf<ScanPage?>(null) }
+    var signatureTargetPage by remember { mutableStateOf<ScanPage?>(null) }
+    var watermarkTargetPage by remember { mutableStateOf<ScanPage?>(null) }
+    var ocrTargetPage by remember { mutableStateOf<ScanPage?>(null) }
+    var noteTargetPage by remember { mutableStateOf<ScanPage?>(null) }
+    var showPdfExportDialog by remember { mutableStateOf(false) }
+
+    var showAdjustPanel by remember(currentIndex) { mutableStateOf(false) }
+    var sliderBrightness by remember(currentPage?.id, currentPage?.adjustments) {
+        mutableFloatStateOf((currentPage?.adjustments?.brightness ?: 0).toFloat())
+    }
+    var sliderContrast by remember(currentPage?.id, currentPage?.adjustments) {
+        mutableFloatStateOf((currentPage?.adjustments?.contrast ?: 0).toFloat())
+    }
+    var sliderDetail by remember(currentPage?.id, currentPage?.adjustments) {
+        mutableFloatStateOf((currentPage?.adjustments?.detail ?: 50).toFloat())
+    }
+
     var isComparingRaw by remember { mutableStateOf(false) }
     var zoom by remember(currentIndex) { mutableFloatStateOf(1f) }
     var pan by remember(currentIndex) { mutableStateOf(Offset.Zero) }
@@ -863,40 +1228,98 @@ private fun EditorScreen(
                     modifier = Modifier
                         .fillMaxWidth()
                         .navigationBarsPadding()
-                        .padding(horizontal = 14.dp, vertical = 8.dp)
+                        .padding(horizontal = 12.dp, vertical = 8.dp)
                 ) {
-                    QualitySelectorRow(quality = quality, onQualityChange = onQualityChange)
-                    Spacer(Modifier.height(4.dp))
-                    PdfLayoutSelectorRow(
-                        pageSize = pdfPageSize,
-                        addMargin = pdfAddMargin,
-                        onPageSizeChange = onPdfPageSizeChange,
-                        onToggleMargin = onTogglePdfMargin
-                    )
+                    // Dòng chất lượng + nút 1 chạm mở Tùy chỉnh PDF Pro (5 khổ giấy, số trang, mật khẩu RC4-128)
+                    LazyRow(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        items(ExportQuality.entries) { option ->
+                            FilterChip(
+                                selected = quality == option,
+                                onClick = { onQualityChange(option) },
+                                label = { Text("${option.label} (${option.hint})", style = MaterialTheme.typography.labelSmall) },
+                                modifier = Modifier.height(28.dp)
+                            )
+                        }
+                        item {
+                            val pdfTag = buildString {
+                                append("PDF: ${pdfPageSize.label}")
+                                if (pdfShowPageNumbers) append(" · #")
+                                append(" · Khóa/Tùy chỉnh")
+                            }
+                            FilterChip(
+                                selected = false,
+                                onClick = { showPdfExportDialog = true },
+                                leadingIcon = { Icon(Icons.Default.Lock, contentDescription = null, modifier = Modifier.size(14.dp)) },
+                                label = { Text(pdfTag, style = MaterialTheme.typography.labelSmall) },
+                                modifier = Modifier.height(28.dp)
+                            )
+                        }
+                    }
+
                     Spacer(Modifier.height(8.dp))
+
+                    // Hàng nút xuất file: Gửi PDF | Gửi Ảnh | Ảnh dài (Zalo) | Lưu Thư viện
                     Row(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
                         Button(
-                            onClick = onSendPdf,
+                            onClick = {
+                                onSendPdf(
+                                    PdfExportOptions(
+                                        pageSize = pdfPageSize,
+                                        orientation = pdfOrientation,
+                                        marginPt = if (pdfAddMargin) 18f else 0f,
+                                        showPageNumbers = pdfShowPageNumbers,
+                                        password = "",
+                                        embedOcrText = true
+                                    )
+                                )
+                            },
                             enabled = hasPages,
-                            modifier = Modifier.weight(1.2f).height(52.dp),
-                            shape = RoundedCornerShape(16.dp)
+                            modifier = Modifier.weight(1.15f).height(48.dp),
+                            shape = RoundedCornerShape(14.dp),
+                            contentPadding = PaddingValues(horizontal = 10.dp)
                         ) {
-                            Icon(painter = painterResource(R.drawable.ic_pdf), contentDescription = null, modifier = Modifier.size(20.dp))
-                            Spacer(Modifier.width(8.dp))
-                            Text("Gửi PDF", fontWeight = FontWeight.Bold)
+                            Icon(painter = painterResource(R.drawable.ic_pdf), contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(5.dp))
+                            Text("Gửi PDF", fontWeight = FontWeight.Bold, fontSize = 13.sp, maxLines = 1)
                         }
                         FilledTonalButton(
                             onClick = onSendImages,
                             enabled = hasPages,
-                            modifier = Modifier.weight(1f).height(52.dp),
-                            shape = RoundedCornerShape(16.dp)
+                            modifier = Modifier.weight(0.95f).height(48.dp),
+                            shape = RoundedCornerShape(14.dp),
+                            contentPadding = PaddingValues(horizontal = 8.dp)
                         ) {
-                            Icon(painter = painterResource(R.drawable.ic_image), contentDescription = null, modifier = Modifier.size(20.dp))
-                            Spacer(Modifier.width(8.dp))
-                            Text("Gửi Ảnh", fontWeight = FontWeight.SemiBold)
+                            Icon(painter = painterResource(R.drawable.ic_image), contentDescription = null, modifier = Modifier.size(17.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("Ảnh", fontWeight = FontWeight.SemiBold, fontSize = 13.sp, maxLines = 1)
+                        }
+                        FilledTonalButton(
+                            onClick = onSendLongImage,
+                            enabled = hasPages,
+                            modifier = Modifier.weight(0.95f).height(48.dp),
+                            shape = RoundedCornerShape(14.dp),
+                            contentPadding = PaddingValues(horizontal = 8.dp)
+                        ) {
+                            Text("Ảnh dài", fontWeight = FontWeight.SemiBold, fontSize = 12.sp, maxLines = 1)
+                        }
+                        FilledTonalIconButton(
+                            onClick = onSaveGallery,
+                            enabled = hasPages,
+                            modifier = Modifier.size(48.dp)
+                        ) {
+                            Icon(
+                                painter = painterResource(R.drawable.ic_folder),
+                                contentDescription = "Lưu vào Thư viện ảnh",
+                                modifier = Modifier.size(20.dp)
+                            )
                         }
                     }
                 }
@@ -1026,7 +1449,29 @@ private fun EditorScreen(
                         )
                     }
 
-                    // U6: Nút nhấn giữ So sánh ảnh gốc ↔ ảnh sau xử lý
+                    // Huy hiệu ghi chú trang (nếu có)
+                    if (!currentPage?.note.isNullOrBlank()) {
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = Color(0xCC37474F),
+                            modifier = Modifier
+                                .align(Alignment.BottomStart)
+                                .padding(10.dp)
+                                .clip(RoundedCornerShape(12.dp))
+                                .clickable { noteTargetPage = currentPage }
+                        ) {
+                            Text(
+                                text = "Ghi chú: ${currentPage?.note.orEmpty()}",
+                                color = Color.White,
+                                style = MaterialTheme.typography.labelSmall,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                            )
+                        }
+                    }
+
+                    // Nút nhấn giữ So sánh ảnh gốc ↔ ảnh sau xử lý
                     if (currentRawFile != null) {
                         Surface(
                             shape = CircleShape,
@@ -1054,7 +1499,91 @@ private fun EditorScreen(
                     }
                 }
 
-                // U3 + U6: Dải chọn bộ lọc không phá hủy + "Áp tất cả"
+                // Bảng 3 thanh trượt tinh chỉnh không phá hủy (Độ sáng / Tương phản / Độ nét)
+                if (currentPage != null && showAdjustPanel) {
+                    Surface(
+                        tonalElevation = 3.dp,
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 2.dp)
+                    ) {
+                        Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp)) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text("Tinh chỉnh ánh sáng · Tương phản · Độ nét", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold)
+                                TextButton(
+                                    onClick = {
+                                        sliderBrightness = 0f
+                                        sliderContrast = 0f
+                                        sliderDetail = 50f
+                                        onUpdatePageAdjustments(currentPage.id, ImageAdjustments())
+                                    },
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                                    modifier = Modifier.height(24.dp)
+                                ) {
+                                    Text("Đặt lại", fontSize = 11.sp)
+                                }
+                            }
+                            EditorSliderRow(
+                                label = "Độ sáng",
+                                value = sliderBrightness,
+                                range = -50f..50f,
+                                valueText = sliderBrightness.roundToInt().let { if (it > 0) "+$it" else "$it" },
+                                onValueChange = { sliderBrightness = it },
+                                onFinished = {
+                                    onUpdatePageAdjustments(
+                                        currentPage.id,
+                                        ImageAdjustments(
+                                            brightness = sliderBrightness.roundToInt(),
+                                            contrast = sliderContrast.roundToInt(),
+                                            detail = sliderDetail.roundToInt()
+                                        )
+                                    )
+                                }
+                            )
+                            EditorSliderRow(
+                                label = "Tương phản",
+                                value = sliderContrast,
+                                range = -50f..50f,
+                                valueText = sliderContrast.roundToInt().let { if (it > 0) "+$it" else "$it" },
+                                onValueChange = { sliderContrast = it },
+                                onFinished = {
+                                    onUpdatePageAdjustments(
+                                        currentPage.id,
+                                        ImageAdjustments(
+                                            brightness = sliderBrightness.roundToInt(),
+                                            contrast = sliderContrast.roundToInt(),
+                                            detail = sliderDetail.roundToInt()
+                                        )
+                                    )
+                                }
+                            )
+                            EditorSliderRow(
+                                label = "Độ nét",
+                                value = sliderDetail,
+                                range = 0f..100f,
+                                valueText = "${sliderDetail.roundToInt()}",
+                                onValueChange = { sliderDetail = it },
+                                onFinished = {
+                                    onUpdatePageAdjustments(
+                                        currentPage.id,
+                                        ImageAdjustments(
+                                            brightness = sliderBrightness.roundToInt(),
+                                            contrast = sliderContrast.roundToInt(),
+                                            detail = sliderDetail.roundToInt()
+                                        )
+                                    )
+                                }
+                            )
+                        }
+                    }
+                }
+
+                // Dải chọn 6 bộ lọc Magic Pro + "Áp tất cả"
                 if (currentPage != null && currentRawFile != null) {
                     LazyRow(
                         modifier = Modifier.fillMaxWidth(),
@@ -1084,11 +1613,11 @@ private fun EditorScreen(
                     }
                 }
 
-                // U3 + U6 + U8: Thanh công cụ cuộn ngang thuận tiện 1 tay
+                // Thanh công cụ Pro cuộn ngang 1 tay (Đủ 100% tính năng tinh túy của CamScanner)
                 if (currentPage != null) {
                     LazyRow(
                         modifier = Modifier.fillMaxWidth(),
-                        contentPadding = PaddingValues(horizontal = 10.dp),
+                        contentPadding = PaddingValues(horizontal = 8.dp),
                         horizontalArrangement = Arrangement.spacedBy(2.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
@@ -1096,9 +1625,9 @@ private fun EditorScreen(
                             item {
                                 TextButton(
                                     onClick = { editingCropPage = currentPage },
-                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                                    contentPadding = PaddingValues(horizontal = 9.dp, vertical = 4.dp)
                                 ) {
-                                    Icon(painter = painterResource(R.drawable.ic_crop), contentDescription = null, modifier = Modifier.size(17.dp))
+                                    Icon(painter = painterResource(R.drawable.ic_crop), contentDescription = null, modifier = Modifier.size(16.dp))
                                     Spacer(Modifier.width(4.dp))
                                     Text("4 góc", style = MaterialTheme.typography.labelMedium)
                                 }
@@ -1107,13 +1636,13 @@ private fun EditorScreen(
                                 val dewarpOn = currentPage.dewarpCurved
                                 TextButton(
                                     onClick = { onToggleCurvedDewarp(currentPage.id) },
-                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                                    contentPadding = PaddingValues(horizontal = 9.dp, vertical = 4.dp)
                                 ) {
                                     Icon(
                                         painter = painterResource(R.drawable.ic_filter_magic),
                                         contentDescription = null,
                                         tint = if (dewarpOn) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
-                                        modifier = Modifier.size(17.dp)
+                                        modifier = Modifier.size(16.dp)
                                     )
                                     Spacer(Modifier.width(4.dp))
                                     Text(
@@ -1124,13 +1653,90 @@ private fun EditorScreen(
                                     )
                                 }
                             }
+                            item {
+                                val active = showAdjustPanel || !currentPage.adjustments.isDefault
+                                TextButton(
+                                    onClick = { showAdjustPanel = !showAdjustPanel },
+                                    contentPadding = PaddingValues(horizontal = 9.dp, vertical = 4.dp)
+                                ) {
+                                    Icon(
+                                        Icons.Default.Edit,
+                                        contentDescription = null,
+                                        tint = if (active) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.size(15.dp)
+                                    )
+                                    Spacer(Modifier.width(4.dp))
+                                    Text(
+                                        if (!currentPage.adjustments.isDefault) "Tinh chỉnh ✓" else "Tinh chỉnh",
+                                        color = if (active) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
+                                        fontWeight = if (active) FontWeight.Bold else FontWeight.Normal,
+                                        style = MaterialTheme.typography.labelMedium
+                                    )
+                                }
+                            }
+                            item {
+                                val hasMarkup = currentPage.markups.isNotEmpty()
+                                TextButton(
+                                    onClick = { markupTargetPage = currentPage },
+                                    contentPadding = PaddingValues(horizontal = 9.dp, vertical = 4.dp)
+                                ) {
+                                    Text(
+                                        if (hasMarkup) "Tẩy & Vẽ ✓" else "Tẩy & Vẽ",
+                                        color = if (hasMarkup) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
+                                        fontWeight = if (hasMarkup) FontWeight.Bold else FontWeight.Normal,
+                                        style = MaterialTheme.typography.labelMedium
+                                    )
+                                }
+                            }
+                            item {
+                                val hasSig = currentPage.signatures.isNotEmpty()
+                                TextButton(
+                                    onClick = { signatureTargetPage = currentPage },
+                                    contentPadding = PaddingValues(horizontal = 9.dp, vertical = 4.dp)
+                                ) {
+                                    Text(
+                                        if (hasSig) "Ký tên ✓" else "Ký tên",
+                                        color = if (hasSig) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
+                                        fontWeight = if (hasSig) FontWeight.Bold else FontWeight.Normal,
+                                        style = MaterialTheme.typography.labelMedium
+                                    )
+                                }
+                            }
+                            item {
+                                val hasWm = currentPage.watermark != null
+                                TextButton(
+                                    onClick = { watermarkTargetPage = currentPage },
+                                    contentPadding = PaddingValues(horizontal = 9.dp, vertical = 4.dp)
+                                ) {
+                                    Text(
+                                        if (hasWm) "Dấu chìm ✓" else "Dấu chìm",
+                                        color = if (hasWm) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
+                                        fontWeight = if (hasWm) FontWeight.Bold else FontWeight.Normal,
+                                        style = MaterialTheme.typography.labelMedium
+                                    )
+                                }
+                            }
+                        }
+                        item {
+                            val hasOcr = !currentPage.ocrText.isNullOrBlank()
+                            TextButton(
+                                onClick = { ocrTargetPage = currentPage },
+                                contentPadding = PaddingValues(horizontal = 9.dp, vertical = 4.dp)
+                            ) {
+                                Text(
+                                    if (hasOcr) "OCR chữ ✓" else "OCR chữ",
+                                    color = if (hasOcr) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
+                                    fontWeight = if (hasOcr) FontWeight.Bold else FontWeight.Normal,
+                                    style = MaterialTheme.typography.labelMedium
+                                )
+                            }
                         }
                         item {
                             TextButton(
                                 onClick = { onRotate(currentPage.id) },
-                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                                contentPadding = PaddingValues(horizontal = 9.dp, vertical = 4.dp)
                             ) {
-                                Icon(painter = painterResource(R.drawable.ic_rotate_right), contentDescription = null, modifier = Modifier.size(17.dp))
+                                Icon(painter = painterResource(R.drawable.ic_rotate_right), contentDescription = null, modifier = Modifier.size(16.dp))
                                 Spacer(Modifier.width(4.dp))
                                 Text("Xoay 90°", style = MaterialTheme.typography.labelMedium)
                             }
@@ -1138,9 +1744,9 @@ private fun EditorScreen(
                         item {
                             TextButton(
                                 onClick = { onAutoOrientPage(currentPage.id) },
-                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                                contentPadding = PaddingValues(horizontal = 9.dp, vertical = 4.dp)
                             ) {
-                                Icon(painter = painterResource(R.drawable.ic_scanner), contentDescription = null, modifier = Modifier.size(17.dp))
+                                Icon(painter = painterResource(R.drawable.ic_scanner), contentDescription = null, modifier = Modifier.size(16.dp))
                                 Spacer(Modifier.width(4.dp))
                                 Text("Tự xoay", style = MaterialTheme.typography.labelMedium)
                             }
@@ -1148,9 +1754,9 @@ private fun EditorScreen(
                         item {
                             TextButton(
                                 onClick = { onRetakePage(currentPage.id) },
-                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                                contentPadding = PaddingValues(horizontal = 9.dp, vertical = 4.dp)
                             ) {
-                                Icon(painter = painterResource(R.drawable.ic_camera), contentDescription = null, modifier = Modifier.size(17.dp))
+                                Icon(painter = painterResource(R.drawable.ic_camera), contentDescription = null, modifier = Modifier.size(16.dp))
                                 Spacer(Modifier.width(4.dp))
                                 Text("Chụp lại", style = MaterialTheme.typography.labelMedium)
                             }
@@ -1158,9 +1764,9 @@ private fun EditorScreen(
                         item {
                             TextButton(
                                 onClick = onAddPages,
-                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                                contentPadding = PaddingValues(horizontal = 9.dp, vertical = 4.dp)
                             ) {
-                                Icon(painter = painterResource(R.drawable.ic_add_photo), contentDescription = null, modifier = Modifier.size(17.dp))
+                                Icon(painter = painterResource(R.drawable.ic_add_photo), contentDescription = null, modifier = Modifier.size(16.dp))
                                 Spacer(Modifier.width(4.dp))
                                 Text("Quét thêm", style = MaterialTheme.typography.labelMedium)
                             }
@@ -1168,23 +1774,52 @@ private fun EditorScreen(
                         item {
                             TextButton(
                                 onClick = onImportMoreImages,
-                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                                contentPadding = PaddingValues(horizontal = 9.dp, vertical = 4.dp)
                             ) {
-                                Icon(painter = painterResource(R.drawable.ic_image), contentDescription = null, modifier = Modifier.size(17.dp))
+                                Icon(painter = painterResource(R.drawable.ic_image), contentDescription = null, modifier = Modifier.size(16.dp))
                                 Spacer(Modifier.width(4.dp))
                                 Text("Nhập ảnh", style = MaterialTheme.typography.labelMedium)
                             }
                         }
                         item {
                             TextButton(
+                                onClick = { onDuplicatePage(currentPage.id) },
+                                contentPadding = PaddingValues(horizontal = 9.dp, vertical = 4.dp)
+                            ) {
+                                Text("Nhân bản", style = MaterialTheme.typography.labelMedium)
+                            }
+                        }
+                        if (doc.pages.size > 1) {
+                            item {
+                                TextButton(
+                                    onClick = { onExtractPage(currentPage.id) },
+                                    contentPadding = PaddingValues(horizontal = 9.dp, vertical = 4.dp)
+                                ) {
+                                    Text("Tách trang", style = MaterialTheme.typography.labelMedium)
+                                }
+                            }
+                        }
+                        item {
+                            TextButton(
+                                onClick = { noteTargetPage = currentPage },
+                                contentPadding = PaddingValues(horizontal = 9.dp, vertical = 4.dp)
+                            ) {
+                                Text(
+                                    if (!currentPage.note.isNullOrBlank()) "Ghi chú ✓" else "Ghi chú",
+                                    style = MaterialTheme.typography.labelMedium
+                                )
+                            }
+                        }
+                        item {
+                            TextButton(
                                 onClick = { onDeletePage(currentPage.id) },
-                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                                contentPadding = PaddingValues(horizontal = 9.dp, vertical = 4.dp)
                             ) {
                                 Icon(
                                     painter = painterResource(R.drawable.ic_delete),
                                     contentDescription = null,
                                     tint = MaterialTheme.colorScheme.error,
-                                    modifier = Modifier.size(17.dp)
+                                    modifier = Modifier.size(16.dp)
                                 )
                                 Spacer(Modifier.width(4.dp))
                                 Text("Xóa", color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.labelMedium)
@@ -1193,12 +1828,12 @@ private fun EditorScreen(
                     }
                 }
 
-                // Dải thumbnail ngang O(1) với itemsIndexed (chạm chuyển trang, giữ-kéo đổi thứ tự)
+                // Dải thumbnail ngang O(1) (chạm chuyển trang, giữ-kéo đổi thứ tự)
                 LazyRow(
                     state = stripState,
                     contentPadding = PaddingValues(horizontal = 14.dp, vertical = 4.dp),
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    modifier = Modifier.fillMaxWidth().height(84.dp)
+                    modifier = Modifier.fillMaxWidth().height(78.dp)
                 ) {
                     itemsIndexed(doc.pages, key = { _, page -> page.id }) { idx, page ->
                         ReorderableItem(reorderStripState, key = page.id) { isDragging ->
@@ -1248,7 +1883,7 @@ private fun EditorScreen(
         }
     }
 
-    // U3: Hộp thoại chỉnh lại 4 góc không phá hủy ngay trong EditorScreen
+    // --- Các Dialog Pro trong EditorScreen ---
     editingCropPage?.let { targetPage ->
         val rawFile = rawFileOf(targetPage)
         if (rawFile != null) {
@@ -1259,6 +1894,7 @@ private fun EditorScreen(
                     file = fileOf(targetPage),
                     rotation = targetPage.rotation,
                     filter = targetPage.filter,
+                    adjustments = targetPage.adjustments,
                     corners = targetPage.corners,
                     dewarpCurved = targetPage.dewarpCurved,
                     revision = targetPage.revision
@@ -1276,76 +1912,126 @@ private fun EditorScreen(
             editingCropPage = null
         }
     }
-}
 
-// =====================================================================
-// BỘ CHỌN 3 MỨC DUNG LƯỢNG & KHỔ GIẤY PDF (U5)
-// =====================================================================
-@Composable
-private fun QualitySelectorRow(
-    quality: ExportQuality,
-    onQualityChange: (ExportQuality) -> Unit
-) {
-    LazyRow(
-        modifier = Modifier.fillMaxWidth(),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(8.dp)
-    ) {
-        item {
-            Text(
-                "Chất lượng:",
-                style = MaterialTheme.typography.labelMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
-        }
-        items(ExportQuality.entries) { option ->
-            FilterChip(
-                selected = quality == option,
-                onClick = { onQualityChange(option) },
-                label = { Text("${option.label} (${option.hint})", style = MaterialTheme.typography.labelSmall) },
-                modifier = Modifier.height(30.dp)
-            )
-        }
+    markupTargetPage?.let { targetPage ->
+        PageMarkupDialog(
+            pageFile = fileOf(targetPage),
+            cacheKey = "${targetPage.id}_${targetPage.revision}",
+            pageRotation = targetPage.rotation,
+            initialMarkups = targetPage.markups,
+            onDismiss = { markupTargetPage = null },
+            onApply = { strokes ->
+                markupTargetPage = null
+                onUpdatePageMarkups(targetPage.id, strokes)
+            }
+        )
+    }
+
+    signatureTargetPage?.let { targetPage ->
+        SignatureStudioDialog(
+            pageFile = fileOf(targetPage),
+            cacheKey = "${targetPage.id}_${targetPage.revision}",
+            pageRotation = targetPage.rotation,
+            signatureDir = signatureDir,
+            savedSignatures = savedSignatures,
+            initialPlacements = targetPage.signatures,
+            onCreateHandwrittenSignature = onCreateHandwrittenSignature,
+            onImportSignatureUri = onImportSignatureUri,
+            onDeleteSavedSignature = onDeleteSavedSignature,
+            onDismiss = { signatureTargetPage = null },
+            onApply = { placements ->
+                signatureTargetPage = null
+                onUpdatePageSignatures(targetPage.id, placements)
+            }
+        )
+    }
+
+    watermarkTargetPage?.let { targetPage ->
+        WatermarkDialog(
+            initial = targetPage.watermark,
+            pageCount = doc.pages.size,
+            onDismiss = { watermarkTargetPage = null },
+            onApplyPage = { wm ->
+                watermarkTargetPage = null
+                onApplyPageWatermark(targetPage.id, wm)
+            },
+            onApplyAll = { wm ->
+                watermarkTargetPage = null
+                onApplyWatermarkAll(wm)
+            }
+        )
+    }
+
+    ocrTargetPage?.let { targetPage ->
+        OcrResultDialog(
+            initialText = targetPage.ocrText,
+            onRunOcr = { cb -> onRunOcr(targetPage.id, cb) },
+            onShareText = onShareText,
+            onDismiss = { ocrTargetPage = null }
+        )
+    }
+
+    noteTargetPage?.let { targetPage ->
+        PageNoteDialog(
+            initialNote = targetPage.note,
+            onDismiss = { noteTargetPage = null },
+            onSave = { note ->
+                noteTargetPage = null
+                onUpdatePageNote(targetPage.id, note)
+            }
+        )
+    }
+
+    if (showPdfExportDialog) {
+        PdfExportDialog(
+            initialPageSize = pdfPageSize,
+            initialOrientation = pdfOrientation,
+            initialAddMargin = pdfAddMargin,
+            initialShowPageNumbers = pdfShowPageNumbers,
+            hasAnyOcr = doc.pages.any { it.ocrLines.isNotEmpty() || !it.ocrText.isNullOrBlank() },
+            onUpdatePageSize = onPdfPageSizeChange,
+            onUpdateOrientation = onPdfOrientationChange,
+            onToggleMargin = onTogglePdfMargin,
+            onTogglePageNumbers = onTogglePdfPageNumbers,
+            onDismiss = { showPdfExportDialog = false },
+            onExport = { options ->
+                showPdfExportDialog = false
+                onSendPdf(options)
+            }
+        )
     }
 }
 
 @Composable
-private fun PdfLayoutSelectorRow(
-    pageSize: PdfPageSize,
-    addMargin: Boolean,
-    onPageSizeChange: (PdfPageSize) -> Unit,
-    onToggleMargin: () -> Unit
+private fun EditorSliderRow(
+    label: String,
+    value: Float,
+    range: ClosedFloatingPointRange<Float>,
+    valueText: String,
+    onValueChange: (Float) -> Unit,
+    onFinished: () -> Unit
 ) {
-    LazyRow(
-        modifier = Modifier.fillMaxWidth(),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(8.dp)
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(30.dp),
+        verticalAlignment = Alignment.CenterVertically
     ) {
-        item {
-            Text(
-                "Khổ PDF:",
-                style = MaterialTheme.typography.labelMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
-        }
-        items(PdfPageSize.entries) { sizeOption ->
-            FilterChip(
-                selected = pageSize == sizeOption,
-                onClick = { onPageSizeChange(sizeOption) },
-                label = { Text(sizeOption.label, style = MaterialTheme.typography.labelSmall) },
-                modifier = Modifier.height(28.dp)
-            )
-        }
-        if (pageSize == PdfPageSize.A4) {
-            item {
-                FilterChip(
-                    selected = addMargin,
-                    onClick = onToggleMargin,
-                    label = { Text("Lề trắng", style = MaterialTheme.typography.labelSmall) },
-                    modifier = Modifier.height(28.dp)
-                )
-            }
-        }
+        Text(label, style = MaterialTheme.typography.labelSmall, modifier = Modifier.width(66.dp))
+        Slider(
+            value = value,
+            onValueChange = onValueChange,
+            onValueChangeFinished = onFinished,
+            valueRange = range,
+            modifier = Modifier.weight(1f)
+        )
+        Text(
+            valueText,
+            style = MaterialTheme.typography.labelSmall,
+            fontWeight = FontWeight.SemiBold,
+            textAlign = TextAlign.End,
+            modifier = Modifier.width(30.dp)
+        )
     }
 }
 

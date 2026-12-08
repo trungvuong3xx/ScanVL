@@ -1,6 +1,7 @@
 package com.scanvl.app.data
 
 import com.scanvl.app.camera.DocumentCornersNorm
+import com.scanvl.app.camera.NormPoint
 import java.io.File
 import java.util.UUID
 
@@ -17,20 +18,117 @@ enum class ExportQuality(val label: String, val hint: String, val maxEdgePx: Int
 }
 
 /**
- * U5 — Khổ giấy xuất PDF chuẩn:
- * - A4:        chuẩn A4 (595.28 × 841.89 pt), tự động xoay ngang/dọc theo ảnh, căn giữa đều khi in.
- * - FIT_IMAGE: chiều rộng chuẩn A4, chiều cao co giãn theo đúng tỉ lệ ảnh (hợp hóa đơn dài).
+ * Khổ giấy xuất PDF chuẩn (5 chế độ chuẩn in ấn quốc tế):
  */
-enum class PdfPageSize(val label: String) {
-    A4("Khổ A4"),
-    FIT_IMAGE("Vừa ảnh")
+enum class PdfPageSize(val label: String, val widthPt: Float, val heightPt: Float) {
+    A4("A4", 595.28f, 841.89f),
+    LETTER("Letter", 612.0f, 792.0f),
+    A5("A5", 419.53f, 595.28f),
+    LEGAL("Legal", 612.0f, 1008.0f),
+    FIT_IMAGE("Vừa ảnh", 595.28f, 841.89f)
+}
+
+enum class PdfOrientation(val label: String) {
+    AUTO("Tự động"),
+    PORTRAIT("Dọc"),
+    LANDSCAPE("Ngang")
+}
+
+data class PdfExportOptions(
+    val pageSize: PdfPageSize = PdfPageSize.A4,
+    val orientation: PdfOrientation = PdfOrientation.AUTO,
+    val marginPt: Float = 0f,
+    val showPageNumbers: Boolean = false,
+    val password: String = "",
+    val embedOcrText: Boolean = true
+)
+
+/**
+ * 3 thanh trượt chỉnh tay không phá hủy (giống thanh Brightness / Contrast / Detail của CamScanner):
+ */
+data class ImageAdjustments(
+    val brightness: Int = 0,  // -50..+50
+    val contrast: Int = 0,    // -50..+50
+    val detail: Int = 50      // 0..100 (50 = mặc định)
+) {
+    val isDefault: Boolean get() = brightness == 0 && contrast == 0 && detail == 50
 }
 
 /**
- * Một trang đã quét (U3 — Lưu trữ không phá hủy):
- * - [fileName]: ảnh thành phẩm hiển thị & xuất PDF.
- * - [rawFileName]: bản gốc đã chuẩn hóa EXIF (≤ 2560px) để chỉnh lại 4 góc / đổi bộ lọc / làm phẳng cong
- *   ngay cả sau khi đã lưu tài liệu.
+ * Công cụ vẽ chú thích / che thông tin / tẩy thông minh trên trang tài liệu:
+ */
+enum class MarkupTool(val label: String) {
+    ERASE("Tẩy xóa"),
+    HIGHLIGHT("Bút dạ quang"),
+    PEN("Bút ghi chú"),
+    REDACT_BOX("Che thông tin")
+}
+
+data class MarkupStroke(
+    val id: String = UUID.randomUUID().toString(),
+    val tool: MarkupTool,
+    val colorArgb: Int,
+    val widthNorm: Float,
+    val points: List<NormPoint>
+)
+
+/**
+ * Chữ ký điện tử đã lưu (PNG nền trong suốt) và vị trí đặt lên trang:
+ */
+data class SavedSignature(
+    val id: String,
+    val fileName: String,
+    val createdAt: Long
+)
+
+data class SignaturePlacement(
+    val id: String = UUID.randomUUID().toString(),
+    val signatureFileName: String,
+    val cxNorm: Float = 0.72f,
+    val cyNorm: Float = 0.82f,
+    val widthNorm: Float = 0.28f,
+    val rotationDeg: Float = 0f
+)
+
+/**
+ * Dấu chìm bảo mật (Watermark) chống lạm dụng CCCD/Hợp đồng:
+ */
+data class WatermarkSpec(
+    val text: String,
+    val colorArgb: Int = 0xFF6B7280.toInt(),
+    val alpha: Float = 0.24f,
+    val tiled: Boolean = true
+)
+
+/**
+ * Một dòng văn bản OCR kèm hộp tọa độ chuẩn hóa [0..1] (phục vụ tìm kiếm + nhúng Searchable PDF).
+ */
+data class OcrLineBox(
+    val text: String,
+    val left: Float,
+    val top: Float,
+    val right: Float,
+    val bottom: Float
+)
+
+/**
+ * Thư mục phân loại tài liệu trên màn hình chính.
+ */
+data class DocFolder(
+    val id: String = UUID.randomUUID().toString(),
+    val name: String,
+    val createdAt: Long = System.currentTimeMillis()
+)
+
+enum class DocSortMode(val label: String) {
+    NEWEST("Mới nhất"),
+    OLDEST("Cũ nhất"),
+    NAME_AZ("Tên A-Z"),
+    MOST_PAGES("Nhiều trang")
+}
+
+/**
+ * Một trang đã quét (Lưu trữ hoàn toàn không phá hủy):
  */
 data class ScanPage(
     val id: String,
@@ -40,11 +138,21 @@ data class ScanPage(
     val filter: DocumentFilter = DocumentFilter.DOCUMENT,
     val corners: DocumentCornersNorm? = null,
     val dewarpCurved: Boolean = false,
+    val adjustments: ImageAdjustments = ImageAdjustments(),
+    val watermark: WatermarkSpec? = null,
+    val signatures: List<SignaturePlacement> = emptyList(),
+    val markups: List<MarkupStroke> = emptyList(),
+    val ocrText: String? = null,
+    val ocrLines: List<OcrLineBox> = emptyList(),
+    val note: String? = null,
     val revision: Int = 0
-)
+) {
+    val hasAnyOverlay: Boolean
+        get() = watermark != null || signatures.isNotEmpty() || markups.isNotEmpty()
+}
 
 /**
- * Một tài liệu = danh sách trang theo thứ tự.
+ * Một tài liệu = danh sách trang theo thứ tự + thư mục tùy chọn.
  * [deletedAt] = null: đang hoạt động; khác null: nằm trong Thùng rác (tự xóa vĩnh viễn sau 30 ngày).
  */
 data class ScanDoc(
@@ -52,22 +160,28 @@ data class ScanDoc(
     val title: String,
     val createdAt: Long,
     val pages: List<ScanPage>,
-    val deletedAt: Long? = null
+    val deletedAt: Long? = null,
+    val folderId: String? = null
 ) {
     val isInTrash: Boolean get() = deletedAt != null
 }
 
 /**
- * Chế độ quét trên màn hình Camera: 1 trang hoặc nhiều trang liên tục.
+ * 4 chế độ quét cốt lõi trên màn hình Camera:
+ * - SINGLE:  Quét đơn 1 trang -> Gửi nhanh 2 chạm.
+ * - BATCH:   Quét liên tục nhiều trang.
+ * - ID_CARD: Quét CCCD / CMND / Thẻ 2 mặt -> tự ghép đúng tỉ lệ thật 85,6×54 mm lên 1 trang A4.
+ * - BOOK:    Quét sách mở 2 trang -> chụp 1 phát tự tách 2 trang Trái/Phải + làm phẳng cong Coons.
  */
-enum class CameraScanTab {
-    SINGLE, BATCH
+enum class CameraScanTab(val label: String) {
+    SINGLE("Đơn"),
+    BATCH("Liên tục"),
+    ID_CARD("CCCD/Thẻ"),
+    BOOK("Sách 2 trang")
 }
 
 /**
  * Phiên mở Camera (giữ trong ViewModel để sống sót qua xoay màn hình / thay đổi cấu hình).
- * - [targetDocId]: null = tạo tài liệu mới; != null = thêm trang vào tài liệu sẵn có.
- * - [retakePageId]: != null = chụp đè thay thế đúng 1 trang trong [targetDocId].
  */
 data class CameraSession(
     val tab: CameraScanTab,
@@ -77,11 +191,6 @@ data class CameraSession(
 
 /**
  * Ảnh được chụp hoặc nhập trong phiên quét.
- * - [rawFile]: ảnh gốc đã chuẩn hóa EXIF & giới hạn ≤ 2560px (không bao giờ bị bộ lọc ghi đè phá hủy).
- * - [trimmedFile]: ảnh trung gian đã cắt phẳng nhưng chưa áp bộ lọc (đổi lọc < 80ms không cần warp lại).
- * - [file]: file hiển thị & xuất hiện tại sau khi làm phẳng 3D và tăng cường tài liệu.
- * - [corners]: 4 góc chuẩn hóa trên [rawFile] (null = giữ nguyên toàn khung chưa cắt).
- * - [dewarpCurved]: bật chế độ làm phẳng trang sách cong bằng lưới Coons 16×16.
  */
 data class CapturedPhoto(
     val id: String = UUID.randomUUID().toString(),
@@ -90,9 +199,11 @@ data class CapturedPhoto(
     val trimmedFile: File? = null,
     val rotation: Int = 0,
     val filter: DocumentFilter = DocumentFilter.DOCUMENT,
+    val adjustments: ImageAdjustments = ImageAdjustments(),
     val corners: DocumentCornersNorm? = null,
     val isCropped: Boolean = false,
     val dewarpCurved: Boolean = false,
+    val detectedCurvedHint: Boolean = false,
     val confidence: Float = 0f,
     val manualAdjusted: Boolean = false,
     val revision: Int = 0,
@@ -100,15 +211,19 @@ data class CapturedPhoto(
 )
 
 /**
- * 4 chế độ xử lý ảnh đầu ra chuẩn chuyên nghiệp:
- * - ORIGINAL:  giữ màu sắc ảnh gốc sau khi nắn phẳng phối cảnh.
- * - DOCUMENT:  khử bóng đổ bảo vệ màu đặc, cân bằng trắng, làm rõ chữ, giữ màu tự nhiên con dấu/banner.
- * - GRAYSCALE: thang xám chuẩn Rec.709 rõ mượt, đã khử bóng nền.
- * - BW:        đen trắng văn bản tương phản cao (hỗ trợ xuất PDF nén 1-bit CCITT Group 4 siêu nhẹ).
+ * 6 chế độ xử lý ảnh đầu ra chuẩn chuyên nghiệp (Magic Pro):
+ * - ORIGINAL:  giữ nguyên màu ảnh sau khi nắn phẳng.
+ * - DOCUMENT:  tự động khử bóng bảo vệ màu đặc, nền trắng sạch, chữ đen sâu sắc nét, giữ màu dấu đỏ/banner xanh.
+ * - LIGHTEN:   làm sáng dịu giữ màu ảnh/nền tự nhiên (rất hợp CCCD, hộ chiếu, bằng cấp, ảnh màu).
+ * - SUPER:     siêu nét tương phản cao cho hóa đơn nhiệt mờ, nét bút chì, bản photo nhạt.
+ * - GRAYSCALE: thang xám chuẩn Rec.709 rõ mượt, sạch bóng đổ.
+ * - BW:        đen trắng văn bản cực sắc cạnh (xuất PDF nén 1-bit CCITT Group 4 nhỏ hơn ~10×).
  */
 enum class DocumentFilter(val label: String) {
     ORIGINAL("Gốc"),
     DOCUMENT("Tài liệu"),
+    LIGHTEN("Làm sáng"),
+    SUPER("Siêu nét"),
     GRAYSCALE("Thang xám"),
     BW("Đen trắng");
 
@@ -116,6 +231,8 @@ enum class DocumentFilter(val label: String) {
         fun fromStoredName(name: String?): DocumentFilter = when (name) {
             "MAGIC_DOC", "DOCUMENT" -> DOCUMENT
             "ORIGINAL" -> ORIGINAL
+            "LIGHTEN" -> LIGHTEN
+            "SUPER" -> SUPER
             "GRAYSCALE" -> GRAYSCALE
             "BW" -> BW
             else -> DOCUMENT

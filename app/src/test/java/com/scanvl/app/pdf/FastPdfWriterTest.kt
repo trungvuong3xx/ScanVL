@@ -1,9 +1,16 @@
 package com.scanvl.app.pdf
 
+import com.scanvl.app.data.OcrLineBox
+import com.scanvl.app.data.PdfExportOptions
+import com.scanvl.app.data.PdfOrientation
+import com.scanvl.app.data.PdfPageSize
 import org.apache.pdfbox.pdmodel.PDDocument
+import org.apache.pdfbox.pdmodel.encryption.InvalidPasswordException
+import org.apache.pdfbox.text.PDFTextStripper
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
@@ -182,6 +189,53 @@ class FastPdfWriterTest {
             println("PDFBox rendered CCITT G4: ${rw}x${rh}, titleY=$titleY, marginLuma=$marginLuma, minTitleLuma=$minTitleLuma, darkSamples=$darkCount, pdfSize=${outPdf.length()} B")
             assertTrue("Nét chữ CCITT G4 phải hiển thị đen sắc nét (< 80), thực tế $minTitleLuma", minTitleLuma < 80)
             assertTrue("Trang CCITT G4 phải chứa đầy đủ nội dung văn bản (darkSamples > 5000), thực tế $darkCount", darkCount > 5000)
+        }
+    }
+
+    @Test
+    fun pdfPro_passwordEncryptedRC4_requiresPasswordAndExtractsOcrAndPageNumber() {
+        System.setProperty("java.awt.headless", "true")
+        val page = fixture("secure.jpg")
+        val outPdf = File(tmp.root, "pro_encrypted_searchable.pdf")
+        val options = PdfExportOptions(
+            pageSize = PdfPageSize.LETTER,
+            orientation = PdfOrientation.PORTRAIT,
+            marginPt = 18f,
+            showPageNumbers = true,
+            password = "ScanVL2026",
+            embedOcrText = true
+        )
+        val ocrLines = listOf(
+            OcrLineBox(text = "HOA DON SCANVL 2026", left = 0.1f, top = 0.15f, right = 0.7f, bottom = 0.22f)
+        )
+        val written = FastPdfWriter.writePro(
+            output = outPdf,
+            pages = listOf(FastPdfWriter.PageInput(page, rotation = 0, ocrLines = ocrLines)),
+            options = options,
+            title = "Tai lieu bao mat"
+        )
+        assertEquals(1, written)
+
+        // 1. Mở KHÔNG có mật khẩu -> PHẢI bị từ chối bởi InvalidPasswordException!
+        try {
+            PDDocument.load(outPdf).use {
+                fail("PDF đã mã hóa RC4-128 không được mở thành công khi thiếu mật khẩu")
+            }
+        } catch (_: InvalidPasswordException) {
+            // Đúng kỳ vọng!
+        }
+
+        // 2. Mở ĐÚNG mật khẩu -> giải mã hoàn hảo, đúng khổ Letter, trích được số trang + chữ OCR ẩn!
+        PDDocument.load(outPdf, "ScanVL2026").use { doc ->
+            assertEquals(1, doc.numberOfPages)
+            val box = doc.getPage(0).mediaBox
+            assertEquals(612.0f, box.width, 0.2f)
+            assertEquals(792.0f, box.height, 0.2f)
+
+            val extracted = PDFTextStripper().getText(doc)
+            println("Decrypted PDF text: ${extracted.trim()}")
+            assertTrue("Phải có số trang '1 / 1', thực tế: $extracted", extracted.contains("1 / 1"))
+            assertTrue("Phải tìm thấy lớp chữ OCR ẩn 'HOA DON SCANVL 2026', thực tế: $extracted", extracted.contains("HOA DON SCANVL 2026"))
         }
     }
 }

@@ -7,6 +7,10 @@ import android.os.SystemClock
 import androidx.exifinterface.media.ExifInterface
 import com.scanvl.app.data.DocumentFilter
 import com.scanvl.app.data.ExportQuality
+import com.scanvl.app.data.ImageAdjustments
+import com.scanvl.app.data.MarkupStroke
+import com.scanvl.app.data.SignaturePlacement
+import com.scanvl.app.data.WatermarkSpec
 import com.scanvl.app.nativecore.ScanVlNative
 import com.scanvl.app.util.PerfMetrics
 import java.io.File
@@ -21,7 +25,8 @@ data class ProcessPhotoResult(
     val confidence: Float,
     val aspectRatio3d: Float,
     val elapsedMs: Long,
-    val suggestedRotationDeg: Int = 0
+    val suggestedRotationDeg: Int = 0,
+    val detectedCurvedHint: Boolean = false
 )
 
 /**
@@ -163,24 +168,42 @@ object DocumentCropper {
         trimmedFile: File? = null,
         reuseTrimmedIfValid: Boolean = false,
         detectOrientation: Boolean = false,
+        adjustments: ImageAdjustments = ImageAdjustments(),
+        markups: List<MarkupStroke> = emptyList(),
+        signatures: List<SignaturePlacement> = emptyList(),
+        watermark: WatermarkSpec? = null,
+        signatureDir: File? = null,
         jpegQuality: Int = 88
     ): ProcessPhotoResult? {
         val startMs = SystemClock.elapsedRealtime()
         if (!rawFile.exists()) return null
 
-        // Fast-path đổi bộ lọc: nếu đã có ảnh trung gian `_trimmed` hợp lệ -> chỉ chạy enhancer (< 80ms)!
+        val hasOverlay = markups.isNotEmpty() || signatures.isNotEmpty() || (watermark != null && watermark.text.isNotBlank())
+
+        // Fast-path đổi bộ lọc / thanh trượt / overlay: nếu đã có ảnh trung gian `_trimmed` hợp lệ -> bỏ qua warp (< 80ms)!
         if (reuseTrimmedIfValid && trimmedFile != null && trimmedFile.exists()) {
             val (trimmedBmp, _) = decodeBoundedBitmap(trimmedFile, ExportQuality.HIGH.maxEdgePx)
             if (trimmedBmp != null) {
                 try {
                     val aspect = trimmedBmp.width.toFloat() / trimmedBmp.height.coerceAtLeast(1).toFloat()
-                    val enhanced = if (filter != DocumentFilter.ORIGINAL) {
-                        DocumentEnhancer.enhanceBitmap(trimmedBmp, filter)
-                    } else {
-                        trimmedBmp
+                    var working: Bitmap = trimmedBmp
+                    if (markups.any { it.tool == com.scanvl.app.data.MarkupTool.ERASE }) {
+                        val erased = PageAnnotationRenderer.applySmartEraseStrokes(working, markups)
+                        if (erased !== working && working !== trimmedBmp) working.recycle()
+                        working = erased
                     }
-                    val saved = saveBitmapAtomic(enhanced, outFile, jpegQuality)
-                    if (enhanced !== trimmedBmp) enhanced.recycle()
+                    if (filter != DocumentFilter.ORIGINAL || !adjustments.isDefault) {
+                        val enh = DocumentEnhancer.enhanceBitmap(working, filter, adjustments)
+                        if (enh !== working && working !== trimmedBmp) working.recycle()
+                        working = enh
+                    }
+                    if (hasOverlay) {
+                        val ov = PageAnnotationRenderer.applyOverlaysInPlace(working, markups, signatures, watermark, signatureDir)
+                        if (ov !== working && working !== trimmedBmp) working.recycle()
+                        working = ov
+                    }
+                    val saved = saveBitmapAtomic(working, outFile, jpegQuality)
+                    if (working !== trimmedBmp) working.recycle()
                     val elapsed = SystemClock.elapsedRealtime() - startMs
                     PerfMetrics.logProcessPhoto(elapsed, cropped = manualCorners != null && !manualCorners.isFullFrame(), filterName = filter.name, confidence = 1f, aspect3d = aspect)
                     return ProcessPhotoResult(
@@ -240,7 +263,7 @@ object DocumentCropper {
 
             val wasCropped = resolvedCorners != null && !resolvedCorners.isFullFrame()
 
-            if (!wasCropped && filter == DocumentFilter.ORIGINAL) {
+            if (!wasCropped && filter == DocumentFilter.ORIGINAL && adjustments.isDefault && !hasOverlay) {
                 trimmedFile?.takeIf { it.exists() }?.delete()
                 if (outFile.absolutePath != rawFile.absolutePath && outFile.exists()) {
                     outFile.delete()
@@ -262,36 +285,51 @@ object DocumentCropper {
                 )
             }
 
-            // Cấp 2: Làm phẳng phối cảnh 3D (hoặc làm phẳng trang cong lưới Coons 16×16 khi bật dewarpCurved)
+            // Kiểm tra nhẹ độ cong của trang (nếu chưa bật dewarpCurved) để gợi ý người dùng 1 chạm
+            var curvedHint = false
             val (warped, aspect3d) = if (wasCropped) {
                 if (dewarpCurved) {
                     CurvedPageDewarper.dewarpBitmap(source, resolvedCorners!!, ExportQuality.HIGH.maxEdgePx)
                 } else {
-                    PerspectiveRectifier.warpBitmap(source, resolvedCorners!!, ExportQuality.HIGH.maxEdgePx)
+                    val bow = estimateCurvatureFast(source, resolvedCorners!!)
+                    curvedHint = bow >= 0.028f
+                    PerspectiveRectifier.warpBitmap(source, resolvedCorners, ExportQuality.HIGH.maxEdgePx)
                 }
             } else {
                 source to (source.width.toFloat() / source.height.coerceAtLeast(1).toFloat())
             }
 
-            // Lưu tầng trung gian `_trimmed` để các lần chuyển bộ lọc sau chạy < 80ms không cần warp lại
+            // Lưu tầng trung gian `_trimmed` để đổi bộ lọc / thanh trượt / overlay siêu nhanh (< 80ms)
             if (trimmedFile != null) {
                 saveBitmapAtomic(warped, trimmedFile, 90)
             }
 
-            // Nhận diện hướng văn bản trên ảnh đã nắn phẳng (nếu được yêu cầu)
-            val suggestedRot = if (detectOrientation) {
-                DocumentOrientationDetector.detectBitmap(warped).takeIf { it.confidence >= 0.55f }?.suggestedRotationDeg ?: 0
-            } else 0
-
-            // Nâng cao chất lượng đầu ra (Chroma-Protected Multi-Scale Deshadow + Enhance NEON)
-            val enhanced = if (filter != DocumentFilter.ORIGINAL) {
-                DocumentEnhancer.enhanceBitmap(warped, filter)
-            } else {
-                warped
+            // Tẩy thông minh (nếu có) -> Nâng cao chất lượng (6 bộ lọc + 3 thanh trượt) -> Vẽ overlay
+            var working: Bitmap = warped
+            if (markups.any { it.tool == com.scanvl.app.data.MarkupTool.ERASE }) {
+                val erased = PageAnnotationRenderer.applySmartEraseStrokes(working, markups)
+                if (erased !== working && working !== warped && working !== source) working.recycle()
+                working = erased
+            }
+            if (filter != DocumentFilter.ORIGINAL || !adjustments.isDefault) {
+                val enh = DocumentEnhancer.enhanceBitmap(working, filter, adjustments)
+                if (enh !== working && working !== warped && working !== source) working.recycle()
+                working = enh
             }
 
-            val saved = saveBitmapAtomic(enhanced, outFile, jpegQuality)
-            if (enhanced !== warped && enhanced !== source) enhanced.recycle()
+            // Nhận diện hướng văn bản trên ảnh sau khử bóng (tránh bị bóng gáy sách làm nhiễu!)
+            val suggestedRot = if (detectOrientation) {
+                DocumentOrientationDetector.detectBitmap(working).takeIf { it.confidence >= 0.55f }?.suggestedRotationDeg ?: 0
+            } else 0
+
+            if (hasOverlay) {
+                val ov = PageAnnotationRenderer.applyOverlaysInPlace(working, markups, signatures, watermark, signatureDir)
+                if (ov !== working && working !== warped && working !== source) working.recycle()
+                working = ov
+            }
+
+            val saved = saveBitmapAtomic(working, outFile, jpegQuality)
+            if (working !== warped && working !== source) working.recycle()
             if (warped !== source) warped.recycle()
 
             val elapsed = SystemClock.elapsedRealtime() - startMs
@@ -303,10 +341,26 @@ object DocumentCropper {
                 confidence = confidence,
                 aspectRatio3d = aspect3d,
                 elapsedMs = elapsed,
-                suggestedRotationDeg = suggestedRot
+                suggestedRotationDeg = suggestedRot,
+                detectedCurvedHint = curvedHint
             )
         } finally {
             source.recycle()
+        }
+    }
+
+    private fun estimateCurvatureFast(source: Bitmap, corners: DocumentCornersNorm): Float {
+        return try {
+            val scale = minOf(1f, 360f / max(source.width, source.height).coerceAtLeast(1))
+            val sw = (source.width * scale).roundToInt().coerceAtLeast(48)
+            val sh = (source.height * scale).roundToInt().coerceAtLeast(48)
+            val small = Bitmap.createScaledBitmap(source, sw, sh, true)
+            val px = IntArray(sw * sh)
+            small.getPixels(px, 0, sw, 0, 0, sw, sh)
+            if (small !== source) small.recycle()
+            CurvedPageDewarper.buildMeshFromArgb(px, sw, sh, corners, source.width, source.height, 800).maxBowRatio
+        } catch (_: Exception) {
+            0f
         }
     }
 

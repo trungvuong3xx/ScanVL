@@ -41,6 +41,7 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -62,6 +63,7 @@ import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilledTonalButton
@@ -90,9 +92,12 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.scale
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size as ComposeSize
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
@@ -308,12 +313,13 @@ fun CameraScannerScreen(
 
     // Trạng thái đọc an toàn từ thread nền (không đọc Compose state trực tiếp từ analysisExecutor)
     val analysisActiveRef = remember { AtomicBoolean(true) }
+    val showLiveQuad = vm.isAutoCropEnabled && (scanTab == CameraScanTab.SINGLE || scanTab == CameraScanTab.BATCH || isRetakeMode)
     SideEffect {
-        analysisActiveRef.set(vm.isAutoCropEnabled && !isShooting && !isReviewing && quickSendPhoto == null)
+        analysisActiveRef.set(showLiveQuad && !isShooting && !isReviewing && quickSendPhoto == null)
     }
     // U4: Motion-Gated Detection — tạm dừng dò biên khi đang lia máy / rung tay (tiết kiệm 40–60% CPU & pin)
     val motionStableRef = rememberMotionStabilityRef(
-        enabled = vm.isAutoCropEnabled && !isReviewing && quickSendPhoto == null
+        enabled = showLiveQuad && !isReviewing && quickSendPhoto == null
     )
 
     val imageAnalysis = remember {
@@ -526,17 +532,33 @@ fun CameraScannerScreen(
             onSuccess = { file ->
                 PerfMetrics.logCaptureSaved(SystemClock.elapsedRealtime() - shutterStartMs)
                 isShooting = false
-                if (wasBlurry) {
+                if (wasBlurry && (scanTab == CameraScanTab.SINGLE || scanTab == CameraScanTab.BATCH)) {
                     showStatusPill("Ảnh có thể hơi mờ — kiểm tra trước khi gửi")
                 }
-                vm.enqueueCapturedPhoto(
-                    rawFile = file,
-                    openQuickSend = (scanTab == CameraScanTab.SINGLE && !isRetakeMode),
-                    lockedLiveCorners = lockedSnapshot
-                )
-                if (isRetakeMode) {
-                    reviewStartIndex = (vm.sessionPhotos.size - 1).coerceAtLeast(0)
-                    isReviewing = true
+                when {
+                    !isRetakeMode && scanTab == CameraScanTab.ID_CARD -> {
+                        val hadFront = vm.idCardFrontRaw != null
+                        vm.enqueueIdCardShot(file)
+                        showStatusPill(
+                            if (!hadFront) "Đã chụp Mặt trước — lật thẻ chụp Mặt sau"
+                            else "Đang ghép 2 mặt CCCD chuẩn A4…"
+                        )
+                    }
+                    !isRetakeMode && scanTab == CameraScanTab.BOOK -> {
+                        vm.enqueueBookSpreadShot(file)
+                        showStatusPill("Đang tách 2 trang sách phẳng…")
+                    }
+                    else -> {
+                        vm.enqueueCapturedPhoto(
+                            rawFile = file,
+                            openQuickSend = (scanTab == CameraScanTab.SINGLE && !isRetakeMode),
+                            lockedLiveCorners = lockedSnapshot
+                        )
+                        if (isRetakeMode) {
+                            reviewStartIndex = (vm.sessionPhotos.size - 1).coerceAtLeast(0)
+                            isReviewing = true
+                        }
+                    }
                 }
             },
             onError = {
@@ -547,8 +569,9 @@ fun CameraScannerScreen(
     }
 
     // Smart Auto-Capture: tự chụp khi bật tính năng + khóa đủ 4 góc tin cậy cao + ổn định ≥ 450ms + sắc nét
-    LaunchedEffect(liveCornersNorm, vm.isAutoSnapLevelEnabled, vm.isAutoCropEnabled, isShooting, isReviewing, quickSendPhoto) {
+    LaunchedEffect(liveCornersNorm, scanTab, vm.isAutoSnapLevelEnabled, vm.isAutoCropEnabled, isShooting, isReviewing, quickSendPhoto) {
         if (!vm.isAutoSnapLevelEnabled || !vm.isAutoCropEnabled) return@LaunchedEffect
+        if (scanTab == CameraScanTab.BOOK || scanTab == CameraScanTab.ID_CARD) return@LaunchedEffect
         if (isShooting || isReviewing || quickSendPhoto != null || !smartSnapArmed) return@LaunchedEffect
         val cur = liveCornersNorm ?: return@LaunchedEffect
         val stableSince = quadStableSinceMs
@@ -624,12 +647,34 @@ fun CameraScannerScreen(
             modifier = Modifier.fillMaxSize()
         )
 
-        // 1.5. Khung nhận diện mép tài liệu thời gian thực (tỉ lệ động từ imageProxy)
-        if (vm.isAutoCropEnabled && !isShooting && !isReviewing && quickSendPhoto == null) {
+        // 1.4. Lưới căn 3×3 (tùy chọn bật trong menu cài đặt)
+        if (vm.showCameraGrid && !isReviewing && quickSendPhoto == null) {
+            CameraGridOverlay(modifier = Modifier.fillMaxSize())
+        }
+
+        // 1.5. Khung nhận diện mép tài liệu thời gian thực (chế độ Đơn / Liên tục / Chụp lại)
+        if (showLiveQuad && !isShooting && !isReviewing && quickSendPhoto == null) {
             LiveDocumentFrameOverlay(
                 cornersNorm = liveCornersNorm,
                 modifier = Modifier.fillMaxSize()
             )
+        }
+
+        // 1.5b. Khung ngắm CCCD / Thẻ 2 mặt (tỉ lệ ISO ID-1 1.585:1)
+        if (!isRetakeMode && scanTab == CameraScanTab.ID_CARD && !isReviewing && quickSendPhoto == null) {
+            IdCardGuideOverlay(
+                hasFrontShot = vm.idCardFrontRaw != null,
+                onClearFront = {
+                    vm.clearIdCardFront()
+                    showStatusPill("Đã hủy mặt trước — chụp lại bước 1/2")
+                },
+                modifier = Modifier.fillMaxSize()
+            )
+        }
+
+        // 1.5c. Vạch căn gáy sách 2 trang (Book Mode)
+        if (!isRetakeMode && scanTab == CameraScanTab.BOOK && !isReviewing && quickSendPhoto == null) {
+            BookSpineOverlay(modifier = Modifier.fillMaxSize())
         }
 
         // 1.6. Vòng báo lấy nét khi chạm (Tap-to-Focus)
@@ -664,6 +709,7 @@ fun CameraScannerScreen(
             flashMode = flashMode,
             showMoreMenu = showMoreMenu,
             showLevelIndicator = vm.showLevelIndicator,
+            showCameraGrid = vm.showCameraGrid,
             isShutterSoundEnabled = vm.isShutterSoundEnabled,
             isAutoCropEnabled = vm.isAutoCropEnabled,
             isAutoSnapLevelEnabled = vm.isAutoSnapLevelEnabled,
@@ -694,6 +740,10 @@ fun CameraScannerScreen(
                 val next = vm.toggleShowLevelIndicator()
                 showStatusPill(if (next) "Cân bằng điện thoại: Bật" else "Cân bằng điện thoại: Tắt")
             },
+            onToggleCameraGrid = {
+                val next = vm.toggleShowCameraGrid()
+                showStatusPill(if (next) "Lưới căn 3×3: Bật" else "Lưới căn 3×3: Tắt")
+            },
             onToggleSound = {
                 val next = vm.toggleShutterSound()
                 showStatusPill(if (next) "Âm thanh chụp: Bật" else "Âm thanh chụp: Im lặng")
@@ -723,13 +773,13 @@ fun CameraScannerScreen(
         )
 
         // 4.5. Status Pill / Retake Banner / Camera Guidance Pill gọn nhẹ
-        val guidanceMsg = if (vm.isAutoCropEnabled && !isShooting && !isReviewing && quickSendPhoto == null) {
+        val guidanceMsg = if (showLiveQuad && !isShooting && !isReviewing && quickSendPhoto == null) {
             val g = liveCornersNorm?.guidance
             if (g != null && g != ScanGuidance.NONE && g != ScanGuidance.SEARCHING) g.message else null
         } else null
         val retakeHint = if (isRetakeMode) "Chụp thay thế trang" else null
         val bannerText = statusPillText ?: guidanceMsg ?: retakeHint
-        val isReadyBanner = statusPillText == null && liveCornersNorm?.guidance == ScanGuidance.READY
+        val isReadyBanner = statusPillText == null && showLiveQuad && liveCornersNorm?.guidance == ScanGuidance.READY
 
         AnimatedVisibility(
             visible = bannerText != null,
@@ -820,6 +870,34 @@ fun CameraScannerScreen(
             }
         }
 
+        // 4.8. Chỉ báo đang xử lý nền (tách sách 2 trang / nhập ảnh)
+        val busyLabel = vm.busy
+        if (busyLabel != null && !isReviewing) {
+            Surface(
+                shape = RoundedCornerShape(16.dp),
+                color = Color(0xDD1A1A1A),
+                modifier = Modifier.align(Alignment.Center)
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 18.dp, vertical = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    CircularProgressIndicator(
+                        color = Color(0xFF00E676),
+                        strokeWidth = 2.5.dp,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(Modifier.width(10.dp))
+                    Text(
+                        text = busyLabel,
+                        color = Color.White,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Medium
+                    )
+                }
+            }
+        }
+
         // 5. BOTTOM CONTROLS: Nút Chụp CỐ ĐỊNH 100% ở giữa; Trái = Nhập ảnh / Thumbnail; Phải = Hoàn thành
         BottomControlsBar(
             scanTab = scanTab,
@@ -828,6 +906,7 @@ fun CameraScannerScreen(
             isShooting = isShooting,
             shutterScale = shutterButtonScale.value,
             showImportWhenEmpty = !isRetakeMode,
+            isRetakeMode = isRetakeMode,
             onSelectTab = { vm.updateCameraTab(it) },
             onShutterClick = { performShutter() },
             onImportImages = {
@@ -897,6 +976,7 @@ fun CameraScannerScreen(
                 vm.applyFilterToAllSessionPhotos(filter)
                 showStatusPill("Đã áp dụng \"${filter.label}\" cho tất cả ${capturedPhotos.size} trang")
             },
+            onUpdateAdjustments = { idx, adj -> vm.updateSessionAdjustments(idx, adj) },
             onDelete = { idx ->
                 vm.deleteSessionPhoto(idx)
                 if (capturedPhotos.isEmpty()) isReviewing = false
@@ -1172,6 +1252,7 @@ private fun TopCameraBar(
     flashMode: CameraFlashMode,
     showMoreMenu: Boolean,
     showLevelIndicator: Boolean,
+    showCameraGrid: Boolean,
     isShutterSoundEnabled: Boolean,
     isAutoCropEnabled: Boolean,
     isAutoSnapLevelEnabled: Boolean,
@@ -1182,6 +1263,7 @@ private fun TopCameraBar(
     onToggleFlash: () -> Unit,
     onToggleMoreMenu: () -> Unit,
     onToggleLevel: () -> Unit,
+    onToggleCameraGrid: () -> Unit,
     onToggleSound: () -> Unit,
     onToggleAutoCrop: () -> Unit,
     onToggleAutoSnapLevel: () -> Unit,
@@ -1283,6 +1365,10 @@ private fun TopCameraBar(
                     DropdownMenuItem(
                         text = { Text(if (showLevelIndicator) "Cân bằng điện thoại: Bật" else "Cân bằng điện thoại: Tắt") },
                         onClick = { onToggleLevel(); onToggleMoreMenu() }
+                    )
+                    DropdownMenuItem(
+                        text = { Text(if (showCameraGrid) "Lưới căn 3×3: Bật" else "Lưới căn 3×3: Tắt") },
+                        onClick = { onToggleCameraGrid(); onToggleMoreMenu() }
                     )
                     DropdownMenuItem(
                         text = { Text(if (isAutoSnapLevelEnabled) "Tự chụp khi ổn định: Bật" else "Tự chụp khi ổn định: Tắt") },
@@ -1448,6 +1534,7 @@ private fun BottomControlsBar(
     isShooting: Boolean,
     shutterScale: Float,
     showImportWhenEmpty: Boolean,
+    isRetakeMode: Boolean,
     onSelectTab: (CameraScanTab) -> Unit,
     onShutterClick: () -> Unit,
     onImportImages: () -> Unit,
@@ -1465,22 +1552,24 @@ private fun BottomControlsBar(
             .padding(top = 10.dp, bottom = 18.dp),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
-        // Tab chọn: [Chụp đơn] | [Hàng loạt]
-        Row(
-            modifier = Modifier.padding(bottom = 14.dp),
-            horizontalArrangement = Arrangement.spacedBy(28.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            CameraTabItem(
-                title = "Chụp đơn",
-                isSelected = scanTab == CameraScanTab.SINGLE,
-                onClick = { onSelectTab(CameraScanTab.SINGLE) }
-            )
-            CameraTabItem(
-                title = "Hàng loạt",
-                isSelected = scanTab == CameraScanTab.BATCH,
-                onClick = { onSelectTab(CameraScanTab.BATCH) }
-            )
+        // 4 chế độ quét cốt lõi: [Đơn] | [Liên tục] | [CCCD/Thẻ] | [Sách 2 trang]
+        if (!isRetakeMode) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 10.dp)
+                    .padding(bottom = 12.dp),
+                horizontalArrangement = Arrangement.SpaceEvenly,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                CameraScanTab.entries.forEach { tab ->
+                    CameraTabItem(
+                        title = tab.label,
+                        isSelected = scanTab == tab,
+                        onClick = { onSelectTab(tab) }
+                    )
+                }
+            }
         }
 
         // Hàng nút chính chiều cao CỐ ĐỊNH -> Nút Chụp không bao giờ dịch chuyển khi chụp trang 1, 2, 3...
@@ -1649,17 +1738,18 @@ private fun CameraTabItem(
     ) {
         Text(
             text = title,
-            color = if (isSelected) Color(0xFF00BFA5) else Color.White.copy(alpha = 0.7f),
-            fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal,
-            fontSize = 15.sp
+            color = if (isSelected) Color(0xFF00E676) else Color.White.copy(alpha = 0.72f),
+            fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
+            fontSize = 13.sp,
+            maxLines = 1
         )
         if (isSelected) {
             Box(
                 modifier = Modifier
                     .padding(top = 4.dp)
-                    .width(24.dp)
+                    .width(22.dp)
                     .height(2.5.dp)
-                    .background(Color(0xFF00BFA5), RoundedCornerShape(2.dp))
+                    .background(Color(0xFF00E676), RoundedCornerShape(2.dp))
             )
         }
     }
@@ -1784,5 +1874,218 @@ private fun LiveDocumentFrameOverlay(
 
         drawLine(cornerColor, p4, Offset(p4.x + bracketLen, p4.y), strokeWidth = bracketWidth, cap = cap)
         drawLine(cornerColor, p4, Offset(p4.x, p4.y - bracketLen), strokeWidth = bracketWidth, cap = cap)
+    }
+}
+
+// =========================================================================
+// LƯỚI CĂN 3×3 (CAMERA GRID)
+// =========================================================================
+@Composable
+private fun CameraGridOverlay(modifier: Modifier = Modifier) {
+    Canvas(modifier = modifier) {
+        val color = Color.White.copy(alpha = 0.34f)
+        val stroke = 1.dp.toPx()
+        for (i in 1..2) {
+            val x = size.width * i / 3f
+            drawLine(color, Offset(x, 0f), Offset(x, size.height), strokeWidth = stroke)
+            val y = size.height * i / 3f
+            drawLine(color, Offset(0f, y), Offset(size.width, y), strokeWidth = stroke)
+        }
+    }
+}
+
+// =========================================================================
+// KHUNG NGẮM CCCD / THẺ 2 MẶT (TỈ LỆ CHUẨN ISO ID-1 85.6 × 54 mm = 1.585:1)
+// =========================================================================
+@Composable
+private fun IdCardGuideOverlay(
+    hasFrontShot: Boolean,
+    onClearFront: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Box(modifier = modifier) {
+        Canvas(modifier = Modifier.fillMaxSize()) {
+            val cardW = size.width * 0.84f
+            val cardH = (cardW / 1.585f).coerceAtMost(size.height * 0.42f)
+            val left = (size.width - cardW) / 2f
+            val top = (size.height - cardH) / 2f - 28.dp.toPx()
+            val radius = CornerRadius(14.dp.toPx(), 14.dp.toPx())
+
+            drawRoundRect(
+                color = Color(0x2200E676),
+                topLeft = Offset(left, top),
+                size = ComposeSize(cardW, cardH),
+                cornerRadius = radius
+            )
+            drawRoundRect(
+                color = if (hasFrontShot) Color(0xFFFFD54F) else Color(0xFF00E676),
+                topLeft = Offset(left, top),
+                size = ComposeSize(cardW, cardH),
+                cornerRadius = radius,
+                style = Stroke(width = 2.6.dp.toPx())
+            )
+        }
+
+        Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            modifier = Modifier
+                .align(Alignment.Center)
+                .padding(top = 240.dp, start = 20.dp, end = 20.dp)
+        ) {
+            Surface(
+                shape = RoundedCornerShape(18.dp),
+                color = if (hasFrontShot) Color(0xDDFFB300) else Color(0xCC00897B)
+            ) {
+                Text(
+                    text = if (hasFrontShot) {
+                        "Bước 2/2: Lật MẶT SAU CCCD/Thẻ vào khung"
+                    } else {
+                        "Bước 1/2: Đặt MẶT TRƯỚC CCCD/Thẻ vào khung"
+                    },
+                    color = if (hasFrontShot) Color.Black else Color.White,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp)
+                )
+            }
+            if (hasFrontShot) {
+                Spacer(Modifier.height(8.dp))
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = Color.Black.copy(alpha = 0.65f),
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(14.dp))
+                        .clickable(onClick = onClearFront)
+                ) {
+                    Text(
+                        text = "Chụp lại Mặt trước",
+                        color = Color(0xFFFF8A80),
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp)
+                    )
+                }
+            }
+        }
+    }
+}
+
+// =========================================================================
+// VẠCH CĂN GÁY SÁCH 2 TRANG (BOOK MODE — 1 CHỤP TÁCH 2 TRANG PHẲNG)
+// Tự khớp trục tách với BookPageSplitter: dọc -> chia Trên/Dưới (tận dụng 100% độ phân giải); ngang -> chia Trái/Phải.
+// =========================================================================
+@Composable
+private fun BookSpineOverlay(modifier: Modifier = Modifier) {
+    BoxWithConstraints(modifier = modifier) {
+        val splitHoriz = maxHeight >= maxWidth
+        Canvas(modifier = Modifier.fillMaxSize()) {
+            val dash = PathEffect.dashPathEffect(floatArrayOf(18f, 12f), 0f)
+            if (splitHoriz) {
+                val padX = size.width * 0.06f
+                val topY = size.height * 0.14f
+                val botY = size.height * 0.72f
+                val midY = (topY + botY) * 0.5f
+                drawLine(
+                    color = Color(0xFF00E676),
+                    start = Offset(padX, midY),
+                    end = Offset(size.width - padX, midY),
+                    strokeWidth = 2.4.dp.toPx(),
+                    pathEffect = dash
+                )
+                drawRect(
+                    color = Color.White.copy(alpha = 0.42f),
+                    topLeft = Offset(padX, topY),
+                    size = ComposeSize(size.width - padX * 2f, botY - topY),
+                    style = Stroke(width = 1.4.dp.toPx())
+                )
+            } else {
+                val padX = size.width * 0.06f
+                val topY = size.height * 0.12f
+                val botY = size.height * 0.74f
+                val midX = size.width * 0.5f
+                drawLine(
+                    color = Color(0xFF00E676),
+                    start = Offset(midX, topY),
+                    end = Offset(midX, botY),
+                    strokeWidth = 2.4.dp.toPx(),
+                    pathEffect = dash
+                )
+                drawRect(
+                    color = Color.White.copy(alpha = 0.42f),
+                    topLeft = Offset(padX, topY),
+                    size = ComposeSize(size.width - padX * 2f, botY - topY),
+                    style = Stroke(width = 1.4.dp.toPx())
+                )
+            }
+        }
+
+        if (splitHoriz) {
+            Column(
+                modifier = Modifier
+                    .align(Alignment.Center)
+                    .padding(bottom = 52.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(120.dp)
+            ) {
+                Surface(shape = RoundedCornerShape(10.dp), color = Color.Black.copy(alpha = 0.48f)) {
+                    Text(
+                        text = "Trang 1 (Trên)",
+                        color = Color.White.copy(alpha = 0.9f),
+                        fontSize = 11.sp,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 3.dp)
+                    )
+                }
+                Surface(shape = RoundedCornerShape(10.dp), color = Color.Black.copy(alpha = 0.48f)) {
+                    Text(
+                        text = "Trang 2 (Dưới)",
+                        color = Color.White.copy(alpha = 0.9f),
+                        fontSize = 11.sp,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 3.dp)
+                    )
+                }
+            }
+        } else {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .align(Alignment.Center)
+                    .padding(horizontal = 36.dp),
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Surface(shape = RoundedCornerShape(10.dp), color = Color.Black.copy(alpha = 0.48f)) {
+                    Text(
+                        text = "Trang Trái",
+                        color = Color.White.copy(alpha = 0.9f),
+                        fontSize = 11.sp,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 3.dp)
+                    )
+                }
+                Surface(shape = RoundedCornerShape(10.dp), color = Color.Black.copy(alpha = 0.48f)) {
+                    Text(
+                        text = "Trang Phải",
+                        color = Color.White.copy(alpha = 0.9f),
+                        fontSize = 11.sp,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 3.dp)
+                    )
+                }
+            }
+        }
+
+        Surface(
+            shape = RoundedCornerShape(16.dp),
+            color = Color.Black.copy(alpha = 0.68f),
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .padding(bottom = 178.dp, start = 20.dp, end = 20.dp)
+        ) {
+            Text(
+                text = "Căn gáy sách vào vạch đứt · 1 lần chụp tách 2 trang phẳng",
+                color = Color(0xFF00E676),
+                fontSize = 11.sp,
+                fontWeight = FontWeight.SemiBold,
+                textAlign = TextAlign.Center,
+                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+            )
+        }
     }
 }

@@ -1,5 +1,9 @@
 package com.scanvl.app.pdf
 
+import com.scanvl.app.data.OcrLineBox
+import com.scanvl.app.data.PdfExportOptions
+import com.scanvl.app.data.PdfOrientation
+import com.scanvl.app.data.PdfPageSize
 import java.io.BufferedOutputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -7,22 +11,25 @@ import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.FilterOutputStream
 import java.io.OutputStream
+import java.security.MessageDigest
+import java.text.Normalizer
 import java.util.Locale
+import kotlin.math.max
+import kotlin.math.min
 
 /**
- * U5 — Bộ ghi PDF tốc độ cao chuyên nghiệp (thuần Kotlin, 0 `.so` thừa):
+ * Bộ ghi PDF tốc độ cao chuẩn Pro (thuần Kotlin, 0 `.so` thừa):
  * - Nhúng NGUYÊN byte JPEG (`/DCTDecode`) với buffer 64 KB -> RAM gần như cố định dù 100 trang.
  * - Nén **1-bit CCITT Group 4 (`/CCITTFaxDecode`, `/K -1`)** chuẩn ITU-T T.6 cho trang Đen trắng ->
- *   dung lượng nhỏ hơn 5–8× so với JPEG màu và chữ sắc cạnh tuyệt đối không nhiễu răng cưa.
- * - Hỗ trợ 2 chế độ khổ giấy:
- *   1. [PageLayoutMode.A4_STANDARD]: chuẩn A4 (595.28 × 841.89 pt), tự xoay ngang/dọc theo ảnh, căn giữa + tùy chọn lề trắng.
- *   2. [PageLayoutMode.FIT_IMAGE]: chiều rộng A4, chiều cao khớp đúng tỉ lệ ảnh (tương thích ngược mặc định).
- * - Ghi đầy đủ PDF `/Info` metadata (`/Title`, `/Creator`, `/Producer`).
+ *   dung lượng nhỏ hơn ~10× so với JPEG màu và chữ sắc cạnh tuyệt đối.
+ * - Hỗ trợ đủ 5 khổ giấy (`A4 / Letter / A5 / Legal / Vừa ảnh`), hướng trang (`Tự động / Dọc / Ngang`), lề trắng.
+ * - Đánh số trang vector (`1 / N`) bằng font chuẩn Helvetica (0 KB).
+ * - Nhúng lớp văn bản OCR ẩn (`3 Tr` — **Searchable PDF**) cho phép bôi đen & tìm kiếm chữ ngay trong PDF.
+ * - Mã hóa **Mật khẩu PDF chuẩn RC4-128 (`/V 2 /R 3 /Length 128`)** thuần Kotlin, tương thích mọi trình đọc PDF.
  */
 object FastPdfWriter {
 
     private const val A4_WIDTH_PT = 595.28f
-    private const val A4_HEIGHT_PT = 841.89f
     private const val BUFFER_SIZE = 64 * 1024
 
     enum class PageLayoutMode {
@@ -35,18 +42,25 @@ object FastPdfWriter {
         val rotation: Int,
         val ccittG4Bytes: ByteArray? = null,
         val ccittWidth: Int = 0,
-        val ccittHeight: Int = 0
+        val ccittHeight: Int = 0,
+        val ocrLines: List<OcrLineBox> = emptyList()
     )
 
-    private sealed class ResolvedPage(val rotation: Int, val imgW: Int, val imgH: Int) {
-        class Jpeg(val file: File, val info: JpegInfo, rotation: Int) : ResolvedPage(rotation, info.width, info.height)
-        class Ccitt4(val bytes: ByteArray, w: Int, h: Int, rotation: Int) : ResolvedPage(rotation, w, h)
+    private sealed class ResolvedPage(
+        val rotation: Int,
+        val imgW: Int,
+        val imgH: Int,
+        val ocrLines: List<OcrLineBox>
+    ) {
+        class Jpeg(val file: File, val info: JpegInfo, rotation: Int, ocr: List<OcrLineBox>) :
+            ResolvedPage(rotation, info.width, info.height, ocr)
+
+        class Ccitt4(val bytes: ByteArray, w: Int, h: Int, rotation: Int, ocr: List<OcrLineBox>) :
+            ResolvedPage(rotation, w, h, ocr)
     }
 
     /**
-     * Ghi danh sách trang ra file PDF chuẩn 1.4.
-     * Mặc định [layoutMode] = [PageLayoutMode.FIT_IMAGE] để giữ tương thích ngược hoàn toàn với unit test cũ.
-     * @return số trang đã ghi thành công.
+     * API tương thích ngược: mặc định [layoutMode] = [PageLayoutMode.FIT_IMAGE].
      */
     fun write(
         output: File,
@@ -55,20 +69,55 @@ object FastPdfWriter {
         marginPt: Float = 0f,
         title: String? = null
     ): Int {
+        val opts = PdfExportOptions(
+            pageSize = if (layoutMode == PageLayoutMode.A4_STANDARD) PdfPageSize.A4 else PdfPageSize.FIT_IMAGE,
+            orientation = PdfOrientation.AUTO,
+            marginPt = marginPt,
+            showPageNumbers = false,
+            password = "",
+            embedOcrText = false
+        )
+        return writePro(output, pages, opts, title)
+    }
+
+    /**
+     * API PDF Pro đầy đủ: 5 khổ giấy, hướng trang, lề trắng, đánh số trang, Searchable OCR & khóa mật khẩu RC4-128.
+     */
+    fun writePro(
+        output: File,
+        pages: List<PageInput>,
+        options: PdfExportOptions = PdfExportOptions(),
+        title: String? = null
+    ): Int {
         val valid = pages.mapNotNull { page ->
             val g4 = page.ccittG4Bytes
             if (g4 != null && g4.isNotEmpty() && page.ccittWidth > 0 && page.ccittHeight > 0) {
-                ResolvedPage.Ccitt4(g4, page.ccittWidth, page.ccittHeight, page.rotation)
+                ResolvedPage.Ccitt4(g4, page.ccittWidth, page.ccittHeight, page.rotation, page.ocrLines)
             } else {
-                JpegInfo.read(page.jpeg)?.let { info -> ResolvedPage.Jpeg(page.jpeg, info, page.rotation) }
+                JpegInfo.read(page.jpeg)?.let { info -> ResolvedPage.Jpeg(page.jpeg, info, page.rotation, page.ocrLines) }
             }
         }
         if (valid.isEmpty()) return 0
 
+        val hasOcr = options.embedOcrText && valid.any { it.ocrLines.isNotEmpty() }
+        val needsFont = options.showPageNumbers || hasOcr
         val hasInfo = !title.isNullOrBlank()
-        val infoObjId = if (hasInfo) 3 + valid.size * 3 else -1
-        val objectCount = 2 + valid.size * 3 + (if (hasInfo) 1 else 0)
+        val hasEncrypt = options.password.isNotEmpty()
+
+        // Phân bổ ID đối tượng rõ ràng, liên tục 1..objectCount
+        // 1 = Catalog, 2 = Pages, [3 = Font nếu cần], sau đó mỗi trang gồm 3 object (Page, Content, Image),
+        // cuối cùng là Info (nếu có) và Encrypt (nếu có).
+        var nextId = 3
+        val fontObjId = if (needsFont) nextId++ else -1
+        val firstPageObjId = nextId
+        nextId += valid.size * 3
+        val infoObjId = if (hasInfo) nextId++ else -1
+        val encryptObjId = if (hasEncrypt) nextId++ else -1
+        val objectCount = nextId - 1
         val offsets = LongArray(objectCount + 1)
+
+        val fileIdBytes = computeFileId(output.name, valid.size, title)
+        val crypto = if (hasEncrypt) PdfRc4Security.create(options.password, fileIdBytes) else null
 
         CountingOutputStream(BufferedOutputStream(FileOutputStream(output), BUFFER_SIZE)).use { out ->
             out.writeAscii("%PDF-1.4\n")
@@ -78,12 +127,19 @@ object FastPdfWriter {
             out.writeAscii("1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n")
 
             offsets[2] = out.count
-            val kids = valid.indices.joinToString(" ") { i -> "${3 + i * 3} 0 R" }
+            val kids = valid.indices.joinToString(" ") { i -> "${firstPageObjId + i * 3} 0 R" }
             out.writeAscii("2 0 obj\n<< /Type /Pages /Kids [$kids] /Count ${valid.size} >>\nendobj\n")
+
+            if (needsFont) {
+                offsets[fontObjId] = out.count
+                out.writeAscii(
+                    "$fontObjId 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>\nendobj\n"
+                )
+            }
 
             val copyBuffer = ByteArray(BUFFER_SIZE)
             valid.forEachIndexed { index, page ->
-                val pageObj = 3 + index * 3
+                val pageObj = firstPageObjId + index * 3
                 val contentObj = pageObj + 1
                 val imageObj = pageObj + 2
                 val rotate = ((page.rotation % 360) + 360) % 360
@@ -94,15 +150,25 @@ object FastPdfWriter {
                 val drawY: Float
                 val drawW: Float
                 val drawH: Float
+                val footerReserve = if (options.showPageNumbers) 22f else 0f
 
-                if (layoutMode == PageLayoutMode.A4_STANDARD) {
-                    // MediaBox theo hệ tọa độ trước khi PDF áp dụng /Rotate -> tự chọn A4 đứng hay ngang khớp hướng ảnh
+                if (options.pageSize != PdfPageSize.FIT_IMAGE) {
+                    val baseW = options.pageSize.widthPt
+                    val baseH = options.pageSize.heightPt
                     val isImgLandscape = page.imgW > page.imgH
-                    pageW = if (isImgLandscape) A4_HEIGHT_PT else A4_WIDTH_PT
-                    pageH = if (isImgLandscape) A4_WIDTH_PT else A4_HEIGHT_PT
-                    val m = marginPt.coerceIn(0f, 72f)
+                    // Xác định MediaBox trước khi PDF xoay /Rotate
+                    val wantLandscapeMedia = when (options.orientation) {
+                        PdfOrientation.AUTO -> isImgLandscape
+                        PdfOrientation.PORTRAIT -> (rotate == 90 || rotate == 270)
+                        PdfOrientation.LANDSCAPE -> (rotate == 0 || rotate == 180)
+                    }
+                    pageW = if (wantLandscapeMedia) max(baseW, baseH) else min(baseW, baseH)
+                    pageH = if (wantLandscapeMedia) min(baseW, baseH) else max(baseW, baseH)
+
+                    val m = options.marginPt.coerceIn(0f, 72f)
+                    val bottomM = max(m, footerReserve)
                     val availW = (pageW - 2f * m).coerceAtLeast(72f)
-                    val availH = (pageH - 2f * m).coerceAtLeast(72f)
+                    val availH = (pageH - m - bottomM).coerceAtLeast(72f)
                     val imgAspect = page.imgW.toFloat() / page.imgH.coerceAtLeast(1).toFloat()
                     if (availW / availH > imgAspect) {
                         drawH = availH
@@ -112,31 +178,60 @@ object FastPdfWriter {
                         drawH = availW / imgAspect
                     }
                     drawX = (pageW - drawW) * 0.5f
-                    drawY = (pageH - drawH) * 0.5f
+                    drawY = bottomM + (availH - drawH) * 0.5f
                 } else {
                     pageW = A4_WIDTH_PT
-                    pageH = A4_WIDTH_PT * page.imgH / page.imgW.coerceAtLeast(1)
-                    val m = marginPt.coerceIn(0f, 54f)
+                    val rawH = A4_WIDTH_PT * page.imgH / page.imgW.coerceAtLeast(1)
+                    pageH = rawH + footerReserve
+                    val m = options.marginPt.coerceIn(0f, 54f)
                     drawW = (pageW - 2f * m).coerceAtLeast(72f)
                     drawH = drawW * page.imgH / page.imgW.coerceAtLeast(1)
                     drawX = (pageW - drawW) * 0.5f
-                    drawY = (pageH - drawH) * 0.5f
+                    drawY = footerReserve + (rawH - drawH) * 0.5f
                 }
 
                 val ws = fmt(pageW)
                 val hs = fmt(pageH)
+                val fontRes = if (needsFont) " /Font << /F1 $fontObjId 0 R >>" else ""
 
                 offsets[pageObj] = out.count
                 out.writeAscii(
                     "$pageObj 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 $ws $hs] /Rotate $rotate " +
-                        "/Resources << /XObject << /Im0 $imageObj 0 R >> >> /Contents $contentObj 0 R >>\nendobj\n"
+                        "/Resources << /XObject << /Im0 $imageObj 0 R >>$fontRes >> /Contents $contentObj 0 R >>\nendobj\n"
                 )
 
-                val content = "q ${fmt(drawW)} 0 0 ${fmt(drawH)} ${fmt(drawX)} ${fmt(drawY)} cm /Im0 Do Q"
+                val contentBuilder = StringBuilder(256)
+                contentBuilder.append("q ${fmt(drawW)} 0 0 ${fmt(drawH)} ${fmt(drawX)} ${fmt(drawY)} cm /Im0 Do Q")
+
+                // Lớp văn bản OCR ẩn (Searchable PDF: rendering mode 3 = invisible, vẫn bôi đen & tìm kiếm chuẩn!)
+                if (options.embedOcrText && page.ocrLines.isNotEmpty()) {
+                    contentBuilder.append("\nBT 3 Tr\n")
+                    for (line in page.ocrLines) {
+                        val safe = toSearchableAscii(line.text)
+                        if (safe.isEmpty()) continue
+                        val boxH = ((line.bottom - line.top).coerceIn(0.01f, 0.25f) * drawH).coerceIn(6f, 48f)
+                        val tx = drawX + line.left.coerceIn(0f, 0.98f) * drawW
+                        val ty = drawY + (1f - line.bottom.coerceIn(0.01f, 1f)) * drawH
+                        contentBuilder.append("/F1 ${fmt(boxH * 0.85f)} Tf 1 0 0 1 ${fmt(tx)} ${fmt(ty)} Tm ($safe) Tj\n")
+                    }
+                    contentBuilder.append("0 Tr ET")
+                }
+
+                // Số trang vector cuối trang
+                if (options.showPageNumbers) {
+                    val label = "${index + 1} / ${valid.size}"
+                    val estW = label.length * 4.8f
+                    val tx = (pageW - estW) * 0.5f
+                    contentBuilder.append("\nq 0.42 g BT /F1 9 Tf ${fmt(tx)} 9 Td ($label) Tj ET Q")
+                }
+
+                val contentBytes = contentBuilder.toString().toByteArray(Charsets.ISO_8859_1)
+                val writtenContent = crypto?.encryptStream(contentBytes, contentObj, 0) ?: contentBytes
+
                 offsets[contentObj] = out.count
-                out.writeAscii(
-                    "$contentObj 0 obj\n<< /Length ${content.length} >>\nstream\n$content\nendstream\nendobj\n"
-                )
+                out.writeAscii("$contentObj 0 obj\n<< /Length ${writtenContent.size} >>\nstream\n")
+                out.write(writtenContent)
+                out.writeAscii("\nendstream\nendobj\n")
 
                 offsets[imageObj] = out.count
                 when (page) {
@@ -151,46 +246,66 @@ object FastPdfWriter {
                                 "/ColorSpace $colorSpace /BitsPerComponent 8 /Filter /DCTDecode " +
                                 "/Length ${page.file.length()} >>\nstream\n"
                         )
+                        val rc4 = crypto?.newStreamCipher(imageObj, 0)
                         FileInputStream(page.file).use { input ->
                             while (true) {
                                 val read = input.read(copyBuffer)
                                 if (read < 0) break
+                                if (rc4 != null) rc4.processInPlace(copyBuffer, 0, read)
                                 out.write(copyBuffer, 0, read)
                             }
                         }
                         out.writeAscii("\nendstream\nendobj\n")
                     }
                     is ResolvedPage.Ccitt4 -> {
-                        // /BlackIs1 false -> bit 0 = đen, bit 1 = trắng đúng chuẩn /DeviceGray mặc định!
+                        val ccittBytes = crypto?.encryptStream(page.bytes, imageObj, 0) ?: page.bytes
                         out.writeAscii(
                             "$imageObj 0 obj\n<< /Type /XObject /Subtype /Image /Width ${page.imgW} /Height ${page.imgH} " +
                                 "/ColorSpace /DeviceGray /BitsPerComponent 1 /Filter /CCITTFaxDecode " +
                                 "/DecodeParms << /K -1 /Columns ${page.imgW} /Rows ${page.imgH} /BlackIs1 false /EndOfBlock true >> " +
-                                "/Length ${page.bytes.size} >>\nstream\n"
+                                "/Length ${ccittBytes.size} >>\nstream\n"
                         )
-                        out.write(page.bytes)
+                        out.write(ccittBytes)
                         out.writeAscii("\nendstream\nendobj\n")
                     }
                 }
             }
 
             if (hasInfo) {
-                val safeTitle = escapePdfAscii(title!!)
                 offsets[infoObjId] = out.count
+                if (crypto != null) {
+                    val tHex = toHex(crypto.encryptStream(toPdfAsciiBytes(title!!), infoObjId, 0))
+                    val cHex = toHex(crypto.encryptStream("ScanVL".toByteArray(Charsets.ISO_8859_1), infoObjId, 0))
+                    val pHex = toHex(crypto.encryptStream("ScanVL FastPdfWriter".toByteArray(Charsets.ISO_8859_1), infoObjId, 0))
+                    out.writeAscii("$infoObjId 0 obj\n<< /Title <$tHex> /Creator <$cHex> /Producer <$pHex> >>\nendobj\n")
+                } else {
+                    val safeTitle = escapePdfAscii(title!!)
+                    out.writeAscii(
+                        "$infoObjId 0 obj\n<< /Title ($safeTitle) /Creator (ScanVL) /Producer (ScanVL FastPdfWriter) >>\nendobj\n"
+                    )
+                }
+            }
+
+            if (crypto != null) {
+                offsets[encryptObjId] = out.count
                 out.writeAscii(
-                    "$infoObjId 0 obj\n<< /Title ($safeTitle) /Creator (ScanVL) /Producer (ScanVL FastPdfWriter) >>\nendobj\n"
+                    "$encryptObjId 0 obj\n<< /Filter /Standard /V 2 /R 3 /Length 128 " +
+                        "/P ${crypto.permissions} /O <${toHex(crypto.oEntry)}> /U <${toHex(crypto.uEntry)}> >>\nendobj\n"
                 )
             }
 
             val xrefOffset = out.count
-            val xref = StringBuilder(objectCount * 20 + 96)
+            val xref = StringBuilder(objectCount * 20 + 160)
             xref.append("xref\n0 ").append(objectCount + 1).append('\n')
             xref.append("0000000000 65535 f \n")
             for (i in 1..objectCount) {
                 xref.append(String.format(Locale.US, "%010d 00000 n \n", offsets[i]))
             }
+            val idHex = toHex(fileIdBytes)
             xref.append("trailer\n<< /Size ").append(objectCount + 1).append(" /Root 1 0 R")
             if (hasInfo) xref.append(" /Info ").append(infoObjId).append(" 0 R")
+            if (crypto != null) xref.append(" /Encrypt ").append(encryptObjId).append(" 0 R")
+            xref.append(" /ID [<").append(idHex).append("> <").append(idHex).append(">]")
             xref.append(" >>\n")
             xref.append("startxref\n").append(xrefOffset).append("\n%%EOF\n")
             out.writeAscii(xref.toString())
@@ -427,6 +542,180 @@ object FastPdfWriter {
             sb.append(c)
         }
         return sb.toString()
+    }
+
+    private fun toPdfAsciiBytes(s: String): ByteArray {
+        val norm = Normalizer.normalize(s, Normalizer.Form.NFD)
+            .replace(Regex("\\p{InCombiningDiacriticalMarks}+"), "")
+            .replace('đ', 'd').replace('Đ', 'D')
+        val out = ByteArray(norm.length) { i ->
+            val code = norm[i].code
+            (if (code in 32..126) code else 32).toByte()
+        }
+        return out
+    }
+
+    private fun toSearchableAscii(s: String): String {
+        val norm = Normalizer.normalize(s, Normalizer.Form.NFD)
+            .replace(Regex("\\p{InCombiningDiacriticalMarks}+"), "")
+            .replace('đ', 'd').replace('Đ', 'D')
+        val sb = StringBuilder(norm.length)
+        for (ch in norm) {
+            if (ch.code !in 32..126) continue
+            if (ch == '(' || ch == ')' || ch == '\\') sb.append('\\')
+            sb.append(ch)
+        }
+        return sb.toString().trim()
+    }
+
+    private fun computeFileId(name: String, count: Int, title: String?): ByteArray {
+        val md = MessageDigest.getInstance("MD5")
+        md.update(name.toByteArray(Charsets.UTF_8))
+        md.update(count.toString().toByteArray(Charsets.US_ASCII))
+        md.update((title ?: "ScanVL").toByteArray(Charsets.UTF_8))
+        md.update(System.nanoTime().toString().toByteArray(Charsets.US_ASCII))
+        return md.digest()
+    }
+
+    private fun toHex(bytes: ByteArray): String {
+        val hex = CharArray(bytes.size * 2)
+        val digits = "0123456789ABCDEF"
+        for (i in bytes.indices) {
+            val v = bytes[i].toInt() and 0xFF
+            hex[i * 2] = digits[v ushr 4]
+            hex[i * 2 + 1] = digits[v and 0x0F]
+        }
+        return String(hex)
+    }
+
+    /**
+     * PDF 1.4 Standard Security Handler (/V 2 /R 3 /Length 128 — RC4-128) thuần Kotlin theo PDF Reference 1.7:
+     * - Thuật toán 3.2 (Encryption key 16 byte)
+     * - Thuật toán 3.3 (Owner /O 32 byte)
+     * - Thuật toán 3.5 (User /U 32 byte)
+     * - Thuật toán 3.1 (Per-object RC4 key `MD5(fileKey || objNum_3LE || genNum_2LE)`)
+     */
+    private class PdfRc4Security private constructor(
+        private val fileKey: ByteArray,
+        val oEntry: ByteArray,
+        val uEntry: ByteArray,
+        val permissions: Int
+    ) {
+        fun newStreamCipher(objNum: Int, genNum: Int): Rc4Cipher {
+            val md = MessageDigest.getInstance("MD5")
+            md.update(fileKey)
+            md.update(
+                byteArrayOf(
+                    (objNum and 0xFF).toByte(),
+                    ((objNum ushr 8) and 0xFF).toByte(),
+                    ((objNum ushr 16) and 0xFF).toByte(),
+                    (genNum and 0xFF).toByte(),
+                    ((genNum ushr 8) and 0xFF).toByte()
+                )
+            )
+            val objKey = md.digest() // min(fileKey.size + 5, 16) = 16 bytes
+            return Rc4Cipher(objKey)
+        }
+
+        fun encryptStream(data: ByteArray, objNum: Int, genNum: Int): ByteArray {
+            val out = data.copyOf()
+            newStreamCipher(objNum, genNum).processInPlace(out, 0, out.size)
+            return out
+        }
+
+        class Rc4Cipher(key: ByteArray) {
+            private val s = IntArray(256) { it }
+            private var i = 0
+            private var j = 0
+
+            init {
+                var k = 0
+                for (idx in 0..255) {
+                    k = (k + s[idx] + (key[idx % key.size].toInt() and 0xFF)) and 0xFF
+                    val tmp = s[idx]; s[idx] = s[k]; s[k] = tmp
+                }
+            }
+
+            fun processInPlace(buf: ByteArray, off: Int, len: Int) {
+                for (p in off until off + len) {
+                    i = (i + 1) and 0xFF
+                    j = (j + s[i]) and 0xFF
+                    val tmp = s[i]; s[i] = s[j]; s[j] = tmp
+                    val ks = s[(s[i] + s[j]) and 0xFF]
+                    buf[p] = ((buf[p].toInt() and 0xFF) xor ks).toByte()
+                }
+            }
+        }
+
+        companion object {
+            private val PADDING = byteArrayOf(
+                0x28, 0xBF.toByte(), 0x4E, 0x5E, 0x4E, 0x75, 0x8A.toByte(), 0x41,
+                0x64, 0x00, 0x4E, 0x56, 0xFF.toByte(), 0xFA.toByte(), 0x01, 0x08,
+                0x2E, 0x2E, 0x00, 0xB6.toByte(), 0xD0.toByte(), 0x68, 0x3E, 0x80.toByte(),
+                0x2F, 0x0C, 0xA9.toByte(), 0xFE.toByte(), 0x64, 0x53, 0x69, 0x7A
+            )
+
+            private fun padPassword(pwd: String): ByteArray {
+                val raw = pwd.toByteArray(Charsets.ISO_8859_1)
+                val out = ByteArray(32)
+                val n = min(32, raw.size)
+                System.arraycopy(raw, 0, out, 0, n)
+                if (n < 32) System.arraycopy(PADDING, 0, out, n, 32 - n)
+                return out
+            }
+
+            fun create(password: String, fileId: ByteArray): PdfRc4Security {
+                // Cho phép in + sao chép văn bản + độ phân giải cao (PDF P = -3904 hoặc -4)
+                val pVal = -4
+                val paddedUser = padPassword(password)
+                val md = MessageDigest.getInstance("MD5")
+
+                // Algorithm 3.3: Compute /O (dùng chính password làm owner password)
+                var ownerHash = md.digest(paddedUser)
+                repeat(50) { ownerHash = md.digest(ownerHash) }
+                val ownerKey = ownerHash.copyOf(16)
+                var oVal = paddedUser.copyOf()
+                for (iter in 0 until 20) {
+                    val iterKey = ByteArray(16) { idx -> (ownerKey[idx].toInt() xor iter).toByte() }
+                    Rc4Cipher(iterKey).processInPlace(oVal, 0, oVal.size)
+                }
+
+                // Algorithm 3.2: Compute 16-byte encryption key
+                md.reset()
+                md.update(paddedUser)
+                md.update(oVal)
+                md.update(
+                    byteArrayOf(
+                        (pVal and 0xFF).toByte(),
+                        ((pVal ushr 8) and 0xFF).toByte(),
+                        ((pVal ushr 16) and 0xFF).toByte(),
+                        ((pVal ushr 24) and 0xFF).toByte()
+                    )
+                )
+                md.update(fileId)
+                var encKey = md.digest()
+                repeat(50) {
+                    md.reset()
+                    md.update(encKey, 0, 16)
+                    encKey = md.digest()
+                }
+                val finalKey = encKey.copyOf(16)
+
+                // Algorithm 3.5: Compute /U
+                md.reset()
+                md.update(PADDING)
+                md.update(fileId)
+                var uHash = md.digest()
+                for (iter in 0 until 20) {
+                    val iterKey = ByteArray(16) { idx -> (finalKey[idx].toInt() xor iter).toByte() }
+                    Rc4Cipher(iterKey).processInPlace(uHash, 0, uHash.size)
+                }
+                val uVal = ByteArray(32)
+                System.arraycopy(uHash, 0, uVal, 0, 16)
+
+                return PdfRc4Security(finalKey, oVal, uVal, pVal)
+            }
+        }
     }
 
     private class CountingOutputStream(out: OutputStream) : FilterOutputStream(out) {

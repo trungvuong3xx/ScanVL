@@ -42,6 +42,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -52,8 +53,11 @@ import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
@@ -88,9 +92,11 @@ import coil.request.ImageRequest
 import com.scanvl.app.R
 import com.scanvl.app.data.CapturedPhoto
 import com.scanvl.app.data.DocumentFilter
+import com.scanvl.app.data.ImageAdjustments
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlin.math.roundToInt
 
 /**
  * Màn hình xem lại chuyên nghiệp sau khi chụp (U6 + U8):
@@ -112,6 +118,7 @@ fun SessionReviewDialog(
     onRestoreOriginal: (Int) -> Unit,
     onApplyFilter: (Int, DocumentFilter) -> Unit,
     onApplyFilterToAll: (DocumentFilter) -> Unit,
+    onUpdateAdjustments: (Int, ImageAdjustments) -> Unit = { _, _ -> },
     onDelete: (Int) -> Unit,
     onFinish: () -> Unit,
     onSendPdf: (() -> Unit)? = null
@@ -135,6 +142,16 @@ fun SessionReviewDialog(
     var zoomScale by remember(currentIndex) { mutableFloatStateOf(1f) }
     var panOffset by remember(currentIndex) { mutableStateOf(Offset.Zero) }
     var isComparingRaw by remember(currentIndex) { mutableStateOf(false) }
+    var showAdjustPanel by remember(currentIndex) { mutableStateOf(false) }
+    var sliderBrightness by remember(currentPhoto?.id, currentPhoto?.adjustments) {
+        mutableFloatStateOf((currentPhoto?.adjustments?.brightness ?: 0).toFloat())
+    }
+    var sliderContrast by remember(currentPhoto?.id, currentPhoto?.adjustments) {
+        mutableFloatStateOf((currentPhoto?.adjustments?.contrast ?: 0).toFloat())
+    }
+    var sliderDetail by remember(currentPhoto?.id, currentPhoto?.adjustments) {
+        mutableFloatStateOf((currentPhoto?.adjustments?.detail ?: 50).toFloat())
+    }
 
     // U6: Tạo dải thumbnail xem trước trực tiếp 4 bộ lọc cho trang đang xem (< 15ms trên luồng nền)
     var filterThumbs by remember { mutableStateOf<Map<DocumentFilter, Bitmap>>(emptyMap()) }
@@ -368,6 +385,114 @@ fun SessionReviewDialog(
                                 modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
                             )
                         }
+                    } else if (currentPhoto != null && !currentPhoto.isProcessing && currentPhoto.detectedCurvedHint && !currentPhoto.dewarpCurved) {
+                        // Tự phát hiện trang sách/giấy cong -> gợi ý 1 chạm làm phẳng Coons 16×16
+                        Surface(
+                            shape = RoundedCornerShape(16.dp),
+                            color = Color(0xDD00695C),
+                            modifier = Modifier
+                                .align(Alignment.BottomCenter)
+                                .padding(bottom = 10.dp)
+                                .clip(RoundedCornerShape(16.dp))
+                                .clickable { onToggleCurvedDewarp(currentIndex) }
+                        ) {
+                            Text(
+                                text = "Phát hiện trang cong · Chạm để làm phẳng ngay",
+                                color = Color.White,
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                            )
+                        }
+                    }
+                }
+
+                // Bảng 3 thanh trượt chỉnh tay (Độ sáng / Tương phản / Độ nét) khi bấm nút "Tinh chỉnh"
+                if (currentPhoto != null && showAdjustPanel) {
+                    Surface(
+                        color = Color(0xFF1F1F1F),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 4.dp)
+                    ) {
+                        Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = "Tinh chỉnh không phá hủy",
+                                    color = Color(0xFF00E676),
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Bold
+                                )
+                                TextButton(
+                                    onClick = {
+                                        sliderBrightness = 0f
+                                        sliderContrast = 0f
+                                        sliderDetail = 50f
+                                        onUpdateAdjustments(currentIndex, ImageAdjustments())
+                                    },
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                                    modifier = Modifier.height(26.dp)
+                                ) {
+                                    Text("Đặt lại", color = Color(0xFFFFD54F), fontSize = 11.sp)
+                                }
+                            }
+                            CompactReviewSlider(
+                                label = "Độ sáng",
+                                value = sliderBrightness,
+                                range = -50f..50f,
+                                valueText = sliderBrightness.roundToInt().let { if (it > 0) "+$it" else "$it" },
+                                onValueChange = { sliderBrightness = it },
+                                onFinished = {
+                                    onUpdateAdjustments(
+                                        currentIndex,
+                                        ImageAdjustments(
+                                            brightness = sliderBrightness.roundToInt(),
+                                            contrast = sliderContrast.roundToInt(),
+                                            detail = sliderDetail.roundToInt()
+                                        )
+                                    )
+                                }
+                            )
+                            CompactReviewSlider(
+                                label = "Tương phản",
+                                value = sliderContrast,
+                                range = -50f..50f,
+                                valueText = sliderContrast.roundToInt().let { if (it > 0) "+$it" else "$it" },
+                                onValueChange = { sliderContrast = it },
+                                onFinished = {
+                                    onUpdateAdjustments(
+                                        currentIndex,
+                                        ImageAdjustments(
+                                            brightness = sliderBrightness.roundToInt(),
+                                            contrast = sliderContrast.roundToInt(),
+                                            detail = sliderDetail.roundToInt()
+                                        )
+                                    )
+                                }
+                            )
+                            CompactReviewSlider(
+                                label = "Độ nét",
+                                value = sliderDetail,
+                                range = 0f..100f,
+                                valueText = "${sliderDetail.roundToInt()}",
+                                onValueChange = { sliderDetail = it },
+                                onFinished = {
+                                    onUpdateAdjustments(
+                                        currentIndex,
+                                        ImageAdjustments(
+                                            brightness = sliderBrightness.roundToInt(),
+                                            contrast = sliderContrast.roundToInt(),
+                                            detail = sliderDetail.roundToInt()
+                                        )
+                                    )
+                                }
+                            )
+                        }
                     }
                 }
 
@@ -419,73 +544,106 @@ fun SessionReviewDialog(
                     }
                 }
 
-                // Thanh hành động nhanh: 4 góc | Phẳng cong | Xoay | Gốc | Xóa
+                // Thanh hành động nhanh cuộn ngang: 4 góc | Phẳng cong | Tinh chỉnh | Xoay | Gốc | Xóa
                 if (currentPhoto != null) {
-                    Row(
+                    LazyRow(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(horizontal = 8.dp, vertical = 4.dp),
-                        horizontalArrangement = Arrangement.SpaceEvenly,
+                            .padding(vertical = 4.dp),
+                        contentPadding = PaddingValues(horizontal = 10.dp),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        FilledTonalButton(
-                            onClick = { manualCropIndex = currentIndex },
-                            enabled = !currentPhoto.isProcessing,
-                            shape = RoundedCornerShape(10.dp),
-                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp)
-                        ) {
-                            Icon(painter = painterResource(R.drawable.ic_crop), contentDescription = null, modifier = Modifier.size(16.dp))
-                            Spacer(Modifier.width(3.dp))
-                            Text("4 góc", fontSize = 12.sp)
-                        }
-
-                        FilledTonalButton(
-                            onClick = { onToggleCurvedDewarp(currentIndex) },
-                            enabled = !currentPhoto.isProcessing,
-                            shape = RoundedCornerShape(10.dp),
-                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
-                            colors = if (currentPhoto.dewarpCurved) {
-                                ButtonDefaults.filledTonalButtonColors(
-                                    containerColor = Color(0xFF00BFA5),
-                                    contentColor = Color.White
-                                )
-                            } else {
-                                ButtonDefaults.filledTonalButtonColors()
+                        item {
+                            FilledTonalButton(
+                                onClick = { manualCropIndex = currentIndex },
+                                enabled = !currentPhoto.isProcessing,
+                                shape = RoundedCornerShape(10.dp),
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
+                            ) {
+                                Icon(painter = painterResource(R.drawable.ic_crop), contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text("4 góc", fontSize = 12.sp)
                             }
-                        ) {
-                            Icon(painter = painterResource(R.drawable.ic_filter_magic), contentDescription = null, modifier = Modifier.size(16.dp))
-                            Spacer(Modifier.width(3.dp))
-                            Text("Phẳng cong", fontSize = 12.sp)
                         }
 
-                        FilledTonalButton(
-                            onClick = { onRotate(currentIndex) },
-                            shape = RoundedCornerShape(10.dp),
-                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp)
-                        ) {
-                            Icon(painter = painterResource(R.drawable.ic_rotate_right), contentDescription = null, modifier = Modifier.size(16.dp))
-                            Spacer(Modifier.width(3.dp))
-                            Text("Xoay", fontSize = 12.sp)
+                        item {
+                            FilledTonalButton(
+                                onClick = { onToggleCurvedDewarp(currentIndex) },
+                                enabled = !currentPhoto.isProcessing,
+                                shape = RoundedCornerShape(10.dp),
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                                colors = if (currentPhoto.dewarpCurved) {
+                                    ButtonDefaults.filledTonalButtonColors(
+                                        containerColor = Color(0xFF00BFA5),
+                                        contentColor = Color.White
+                                    )
+                                } else {
+                                    ButtonDefaults.filledTonalButtonColors()
+                                }
+                            ) {
+                                Icon(painter = painterResource(R.drawable.ic_filter_magic), contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text("Phẳng cong", fontSize = 12.sp)
+                            }
                         }
 
-                        FilledTonalButton(
-                            onClick = { onRestoreOriginal(currentIndex) },
-                            enabled = !currentPhoto.isProcessing && (currentPhoto.isCropped || currentPhoto.filter != DocumentFilter.ORIGINAL),
-                            shape = RoundedCornerShape(10.dp),
-                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp)
-                        ) {
-                            Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
-                            Spacer(Modifier.width(3.dp))
-                            Text("Gốc", fontSize = 12.sp)
+                        item {
+                            val hasCustomAdj = !currentPhoto.adjustments.isDefault
+                            FilledTonalButton(
+                                onClick = { showAdjustPanel = !showAdjustPanel },
+                                enabled = !currentPhoto.isProcessing,
+                                shape = RoundedCornerShape(10.dp),
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                                colors = if (showAdjustPanel || hasCustomAdj) {
+                                    ButtonDefaults.filledTonalButtonColors(
+                                        containerColor = Color(0xFF00BFA5),
+                                        contentColor = Color.White
+                                    )
+                                } else {
+                                    ButtonDefaults.filledTonalButtonColors()
+                                }
+                            ) {
+                                Icon(Icons.Default.Edit, contentDescription = null, modifier = Modifier.size(15.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text("Tinh chỉnh", fontSize = 12.sp)
+                            }
                         }
 
-                        IconButton(onClick = { onDelete(currentIndex) }) {
-                            Icon(
-                                painter = painterResource(R.drawable.ic_delete),
-                                contentDescription = "Xóa",
-                                tint = Color(0xFFFF5252),
-                                modifier = Modifier.size(20.dp)
-                            )
+                        item {
+                            FilledTonalButton(
+                                onClick = { onRotate(currentIndex) },
+                                shape = RoundedCornerShape(10.dp),
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
+                            ) {
+                                Icon(painter = painterResource(R.drawable.ic_rotate_right), contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text("Xoay", fontSize = 12.sp)
+                            }
+                        }
+
+                        item {
+                            FilledTonalButton(
+                                onClick = { onRestoreOriginal(currentIndex) },
+                                enabled = !currentPhoto.isProcessing && (currentPhoto.isCropped || currentPhoto.filter != DocumentFilter.ORIGINAL || !currentPhoto.adjustments.isDefault),
+                                shape = RoundedCornerShape(10.dp),
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
+                            ) {
+                                Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text("Gốc", fontSize = 12.sp)
+                            }
+                        }
+
+                        item {
+                            IconButton(onClick = { onDelete(currentIndex) }) {
+                                Icon(
+                                    painter = painterResource(R.drawable.ic_delete),
+                                    contentDescription = "Xóa",
+                                    tint = Color(0xFFFF5252),
+                                    modifier = Modifier.size(20.dp)
+                                )
+                            }
                         }
                     }
                 }
@@ -668,5 +826,47 @@ internal fun ScanWipeProgressOverlay(modifier: Modifier = Modifier) {
                 modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp)
             )
         }
+    }
+}
+
+@Composable
+private fun CompactReviewSlider(
+    label: String,
+    value: Float,
+    range: ClosedFloatingPointRange<Float>,
+    valueText: String,
+    onValueChange: (Float) -> Unit,
+    onFinished: () -> Unit
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(32.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(
+            text = label,
+            color = Color(0xFFDDDDDD),
+            fontSize = 11.sp,
+            modifier = Modifier.width(68.dp)
+        )
+        Slider(
+            value = value,
+            onValueChange = onValueChange,
+            onValueChangeFinished = onFinished,
+            valueRange = range,
+            colors = SliderDefaults.colors(
+                thumbColor = Color(0xFF00E676),
+                activeTrackColor = Color(0xFF00BFA5)
+            ),
+            modifier = Modifier.weight(1f)
+        )
+        Text(
+            text = valueText,
+            color = Color.White,
+            fontSize = 11.sp,
+            fontWeight = FontWeight.SemiBold,
+            modifier = Modifier.width(32.dp)
+        )
     }
 }
