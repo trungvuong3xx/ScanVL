@@ -109,6 +109,12 @@ class DocumentStore(context: Context) {
         get() = DocumentFilter.fromStoredName(prefs.getString(KEY_DEFAULT_FILTER, null))
         set(value) = prefs.edit().putString(KEY_DEFAULT_FILTER, value.name).apply()
 
+    var cameraResolutionMode: CameraResolutionMode
+        get() = prefs.getString(KEY_CAMERA_RES_MODE, null)?.let { name ->
+            CameraResolutionMode.entries.firstOrNull { it.name == name }
+        } ?: CameraResolutionMode.ULTRA
+        set(value) = prefs.edit().putString(KEY_CAMERA_RES_MODE, value.name).apply()
+
     var exportQuality: ExportQuality
         get() = prefs.getString(KEY_QUALITY, null)?.let { name ->
             ExportQuality.entries.firstOrNull { it.name == name }
@@ -877,6 +883,7 @@ class DocumentStore(context: Context) {
         private const val KEY_CAMERA_GRID = "camera_grid_overlay"
         private const val KEY_AUTO_ROTATE = "auto_rotate_enabled"
         private const val KEY_DEFAULT_FILTER = "default_filter"
+        private const val KEY_CAMERA_RES_MODE = "camera_resolution_mode"
         private const val KEY_QUALITY = "export_quality"
         private const val KEY_PDF_PAGE_SIZE = "pdf_page_size"
         private const val KEY_PDF_ORIENTATION = "pdf_orientation"

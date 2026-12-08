@@ -17,6 +17,26 @@ enum class ExportQuality(val label: String, val hint: String, val maxEdgePx: Int
     HIGH("Cao", "Siêu nét", 2800, 94)
 }
 
+/**
+ * 3 mức độ phân giải chụp trực tiếp từ Camera (chuyển nhanh 1 chạm ngay trên thanh Camera):
+ * - COMPACT (HD):  chụp nhẹ ~2MP (1600px) — quét hàng loạt nhanh, tiết kiệm bộ nhớ.
+ * - STANDARD (FHD): chụp chuẩn ~8MP (2200px) — cân bằng tốc độ và độ nét hàng ngày.
+ * - ULTRA (MAX):   chụp tối đa cảm biến (12MP+, giải mã 3840px -> xuất 2800px) — ngồi chụp góc rộng
+ *                  tài liệu lớn A4/A3 vẫn giữ rõ nét từng dòng chữ nhỏ!
+ */
+enum class CameraResolutionMode(
+    val label: String,
+    val badge: String,
+    val targetCaptureLongEdge: Int,
+    val rawDecodeMaxEdge: Int,
+    val outputMaxEdge: Int,
+    val jpegQuality: Int
+) {
+    COMPACT("Nhỏ (Nhanh)", "HD", 1600, 2000, 1600, 86),
+    STANDARD("Vừa (Chuẩn)", "FHD", 2800, 3200, 2200, 92),
+    ULTRA("To (Siêu nét)", "MAX", 4800, 3840, 2800, 95)
+}
+
 enum class DocDateOrder(val label: String) {
     DMY("Ngày-Tháng-Năm"),
     YMD("Năm-Tháng-Ngày")

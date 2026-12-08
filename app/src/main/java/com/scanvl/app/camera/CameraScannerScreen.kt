@@ -122,6 +122,7 @@ import coil.compose.AsyncImage
 import coil.request.ImageRequest
 import com.scanvl.app.AppViewModel
 import com.scanvl.app.R
+import com.scanvl.app.data.CameraResolutionMode
 import com.scanvl.app.data.CameraScanTab
 import com.scanvl.app.data.CapturedPhoto
 import com.scanvl.app.data.DocumentFilter
@@ -145,6 +146,14 @@ import kotlin.math.roundToInt
 enum class CameraFlashMode {
     OFF, ON, AUTO, TORCH
 }
+
+private data class CameraBindKey(
+    val provider: ProcessCameraProvider,
+    val previewView: PreviewView,
+    val autoCrop: Boolean,
+    val resMode: CameraResolutionMode,
+    val physicalCameraId: String?
+)
 
 /**
  * Màn hình Camera Quét Tài Liệu siêu tốc, tối giản & ổn định:
@@ -296,15 +305,27 @@ fun CameraScannerScreen(
     }
 
     // 4. CameraX UseCases + Tái sử dụng DetectionWorkspace (0 Bitmap allocation mỗi frame)
-    // Dùng CAPTURE_MODE_MAXIMIZE_QUALITY + ảnh phân giải cao nhất 4:3 + JPEG 95% để ảnh chụp thực tế luôn sắc nét, khóa nét AF chuẩn!
-    val imageCapture = remember {
+    // Độ phân giải chụp tùy biến (Nhỏ HD / Vừa FHD / To MAX cảm biến 12MP+) + tỉ lệ chuẩn 4:3 góc rộng tối đa!
+    val resMode = vm.cameraResolutionMode
+    val imageCapture = remember(resMode) {
+        val strategy = if (resMode == CameraResolutionMode.ULTRA) {
+            ResolutionStrategy.HIGHEST_AVAILABLE_STRATEGY
+        } else {
+            ResolutionStrategy(
+                Size(resMode.targetCaptureLongEdge, (resMode.targetCaptureLongEdge * 3) / 4),
+                ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER
+            )
+        }
         val captureSelector = ResolutionSelector.Builder()
             .setAspectRatioStrategy(AspectRatioStrategy.RATIO_4_3_FALLBACK_AUTO_STRATEGY)
-            .setResolutionStrategy(ResolutionStrategy.HIGHEST_AVAILABLE_STRATEGY)
+            .setResolutionStrategy(strategy)
             .build()
         ImageCapture.Builder()
-            .setCaptureMode(ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY)
-            .setJpegQuality(95)
+            .setCaptureMode(
+                if (resMode == CameraResolutionMode.COMPACT) ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY
+                else ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY
+            )
+            .setJpegQuality(resMode.jpegQuality)
             .setResolutionSelector(captureSelector)
             .setFlashMode(ImageCapture.FLASH_MODE_OFF)
             .build()
@@ -350,9 +371,20 @@ fun CameraScannerScreen(
     var cameraProvider by remember { mutableStateOf<ProcessCameraProvider?>(null) }
     var previewViewRef by remember { mutableStateOf<PreviewView?>(null) }
     var cameraControl by remember { mutableStateOf<Camera?>(null) }
+    var lensOptions by remember { mutableStateOf(listOf(CameraLensOption("main_1x", "1×", 1f))) }
+    var activePhysicalCameraId by remember { mutableStateOf<String?>(null) }
+    var pendingTargetZoom by remember { mutableFloatStateOf(1f) }
     // U4: Chặn double-bind CameraX khi khởi động (OPENING -> CLOSING -> REOPENING)
-    var lastBoundKey by remember { mutableStateOf<Triple<ProcessCameraProvider, PreviewView, Boolean>?>(null) }
-    val previewUseCase = remember { Preview.Builder().build() }
+    var lastBoundKey by remember { mutableStateOf<CameraBindKey?>(null) }
+    // Ép Preview dùng đúng cảm biến 4:3 để khớp 1:1 với ImageCapture & giữ trọn 100% trường nhìn ngang!
+    val previewUseCase = remember {
+        val previewSelector = ResolutionSelector.Builder()
+            .setAspectRatioStrategy(AspectRatioStrategy.RATIO_4_3_FALLBACK_AUTO_STRATEGY)
+            .build()
+        Preview.Builder()
+            .setResolutionSelector(previewSelector)
+            .build()
+    }
 
     // Nạp từ future đã pre-warm ngay trong MainActivity.onCreate()
     LaunchedEffect(context) {
@@ -366,15 +398,16 @@ fun CameraScannerScreen(
         }, ContextCompat.getMainExecutor(context))
     }
 
-    // Bind / Rebind CameraX tối ưu: chỉ bind ĐÚNG 1 LẦN cho mỗi trạng thái (provider, previewView, isAutoCrop)
-    LaunchedEffect(cameraProvider, previewViewRef, vm.isAutoCropEnabled) {
+    // Bind / Rebind CameraX tối ưu theo trạng thái (provider, previewView, autoCrop, resMode, ống kính vật lý)
+    LaunchedEffect(cameraProvider, previewViewRef, vm.isAutoCropEnabled, resMode, activePhysicalCameraId) {
         val provider = cameraProvider ?: return@LaunchedEffect
         val pv = previewViewRef ?: return@LaunchedEffect
-        val bindKey = Triple(provider, pv, vm.isAutoCropEnabled)
+        val bindKey = CameraBindKey(provider, pv, vm.isAutoCropEnabled, resMode, activePhysicalCameraId)
         if (lastBoundKey == bindKey) return@LaunchedEffect
         lastBoundKey = bindKey
 
         previewUseCase.setSurfaceProvider(pv.surfaceProvider)
+        val selector = CameraLensHelper.buildCameraSelector(activePhysicalCameraId)
 
         try {
             provider.unbindAll()
@@ -459,7 +492,7 @@ fun CameraScannerScreen(
                 }
                 provider.bindToLifecycle(
                     lifecycleOwner,
-                    CameraSelector.DEFAULT_BACK_CAMERA,
+                    selector,
                     previewUseCase,
                     imageCapture,
                     imageAnalysis
@@ -470,13 +503,22 @@ fun CameraScannerScreen(
                 liveCornersNorm = null
                 provider.bindToLifecycle(
                     lifecycleOwner,
-                    CameraSelector.DEFAULT_BACK_CAMERA,
+                    selector,
                     previewUseCase,
                     imageCapture
                 )
             }
 
             cameraControl = boundCamera
+            if (activePhysicalCameraId == null) {
+                lensOptions = CameraLensHelper.discoverLensOptions(provider, boundCamera)
+            }
+            val zs = boundCamera.cameraInfo.zoomState.value
+            if (zs != null) {
+                val clamped = pendingTargetZoom.coerceIn(zs.minZoomRatio, zs.maxZoomRatio.coerceAtMost(4f))
+                boundCamera.cameraControl.setZoomRatio(clamped)
+                zoomRatio = clamped
+            }
             // Áp lại chế độ đèn Flash sau khi bind & kích hoạt khóa nét trung tâm nhẹ ban đầu
             applyFlashMode(flashMode, boundCamera, imageCapture)
             try {
@@ -489,6 +531,9 @@ fun CameraScannerScreen(
             } catch (_: Exception) {}
         } catch (e: Exception) {
             e.printStackTrace()
+            if (activePhysicalCameraId != null) {
+                activePhysicalCameraId = null
+            }
         }
     }
 
@@ -607,286 +652,343 @@ fun CameraScannerScreen(
             .fillMaxSize()
             .background(Color.Black)
     ) {
-        // 1. Live Camera Preview + Tap-to-Focus + Theo dõi STREAMING để đo thời gian camera sẵn sàng
-        AndroidView(
-            factory = { ctx ->
-                @SuppressLint("ClickableViewAccessibility")
-                val previewView = PreviewView(ctx).apply {
-                    layoutParams = ViewGroup.LayoutParams(
-                        ViewGroup.LayoutParams.MATCH_PARENT,
-                        ViewGroup.LayoutParams.MATCH_PARENT
-                    )
-                    scaleType = PreviewView.ScaleType.FILL_CENTER
-                    implementationMode = PreviewView.ImplementationMode.PERFORMANCE
-
-                    previewStreamState.observe(lifecycleOwner) { state ->
-                        if (state == PreviewView.StreamState.STREAMING) {
-                            PerfMetrics.markCameraStreaming()
-                        }
+        // Bố cục 3 vùng tách biệt (TopBar | Khung ngắm trọn góc 4:3 FIT_CENTER | BottomBar)
+        // -> KHÔNG cắt mất 40% chiều ngang cảm biến như FILL_CENTER, KHÔNG bị thanh nút che mất mép giấy!
+        // Ngồi thoải mái vẫn chụp trọn tờ A5 / A4 mà không cần giơ tay cao!
+        Column(modifier = Modifier.fillMaxSize()) {
+            // 1. TOP BAR gọn gàng: [X] — [Flash] [Độ phân giải HD/FHD/MAX] [Bộ lọc] [•••]
+            TopCameraBar(
+                flashMode = flashMode,
+                showMoreMenu = showMoreMenu,
+                showLevelIndicator = vm.showLevelIndicator,
+                showCameraGrid = vm.showCameraGrid,
+                isShutterSoundEnabled = vm.isShutterSoundEnabled,
+                isAutoCropEnabled = vm.isAutoCropEnabled,
+                isAutoSnapLevelEnabled = vm.isAutoSnapLevelEnabled,
+                isAutoRotateEnabled = vm.isAutoRotateEnabled,
+                showEvSlider = showEvSlider,
+                selectedFilter = vm.defaultFilter,
+                resolutionMode = vm.cameraResolutionMode,
+                onClose = onClose,
+                onToggleFlash = {
+                    val next = when (flashMode) {
+                        CameraFlashMode.OFF -> CameraFlashMode.ON
+                        CameraFlashMode.ON -> CameraFlashMode.AUTO
+                        CameraFlashMode.AUTO -> CameraFlashMode.TORCH
+                        CameraFlashMode.TORCH -> CameraFlashMode.OFF
                     }
-
-                    val scaleDetector = ScaleGestureDetector(
-                        ctx,
-                        object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
-                            override fun onScale(detector: ScaleGestureDetector): Boolean {
-                                val cam = cameraControl ?: return false
-                                val zs = cam.cameraInfo.zoomState.value ?: return false
-                                val nextZoom = (zs.zoomRatio * detector.scaleFactor).coerceIn(zs.minZoomRatio, zs.maxZoomRatio.coerceAtMost(4f))
-                                cam.cameraControl.setZoomRatio(nextZoom)
-                                zoomRatio = nextZoom
-                                return true
-                            }
+                    flashMode = next
+                    applyFlashMode(next, cameraControl, imageCapture)
+                    showStatusPill(
+                        when (next) {
+                            CameraFlashMode.OFF -> "Flash: Tắt"
+                            CameraFlashMode.ON -> "Flash: Bật khi chụp"
+                            CameraFlashMode.AUTO -> "Flash: Tự động"
+                            CameraFlashMode.TORCH -> "Đèn pin: Sáng liên tục"
                         }
                     )
-
-                    setOnTouchListener { view, event ->
-                        scaleDetector.onTouchEvent(event)
-                        if (!scaleDetector.isInProgress && event.action == MotionEvent.ACTION_UP && event.pointerCount == 1) {
-                            val point = meteringPointFactory.createPoint(event.x, event.y)
-                            val action = FocusMeteringAction.Builder(
-                                point,
-                                FocusMeteringAction.FLAG_AF or FocusMeteringAction.FLAG_AE
-                            ).setAutoCancelDuration(3, TimeUnit.SECONDS).build()
-                            cameraControl?.cameraControl?.startFocusAndMetering(action)
-                            focusTapOffset = Offset(event.x, event.y)
-                            focusTapSeq++
-                            view.performClick()
-                            true
-                        } else {
-                            true
-                        }
-                    }
-                }
-                previewViewRef = previewView
-                previewView
-            },
-            modifier = Modifier.fillMaxSize()
-        )
-
-        // 1.4. Lưới căn 3×3 (tùy chọn bật trong menu cài đặt)
-        if (vm.showCameraGrid && !isReviewing && quickSendPhoto == null) {
-            CameraGridOverlay(modifier = Modifier.fillMaxSize())
-        }
-
-        // 1.5. Khung nhận diện mép tài liệu thời gian thực (chế độ Đơn / Liên tục / Chụp lại)
-        if (showLiveQuad && !isShooting && !isReviewing && quickSendPhoto == null) {
-            LiveDocumentFrameOverlay(
-                cornersNorm = liveCornersNorm,
-                modifier = Modifier.fillMaxSize()
-            )
-        }
-
-        // 1.5b. Khung ngắm CCCD / Thẻ 2 mặt (tỉ lệ ISO ID-1 1.585:1)
-        if (!isRetakeMode && scanTab == CameraScanTab.ID_CARD && !isReviewing && quickSendPhoto == null) {
-            IdCardGuideOverlay(
-                hasFrontShot = vm.idCardFrontRaw != null,
-                onClearFront = {
-                    vm.clearIdCardFront()
-                    showStatusPill("Đã hủy mặt trước — chụp lại bước 1/2")
                 },
-                modifier = Modifier.fillMaxSize()
+                onCycleResolution = {
+                    val next = vm.cycleCameraResolutionMode()
+                    showStatusPill("Phân giải: ${next.label} (${next.badge})")
+                },
+                onSelectResolution = { mode ->
+                    vm.updateCameraResolutionMode(mode)
+                    showStatusPill("Phân giải: ${mode.label} (${mode.badge})")
+                },
+                onToggleMoreMenu = { showMoreMenu = !showMoreMenu },
+                onToggleLevel = {
+                    val next = vm.toggleShowLevelIndicator()
+                    showStatusPill(if (next) "Cân bằng điện thoại: Bật" else "Cân bằng điện thoại: Tắt")
+                },
+                onToggleCameraGrid = {
+                    val next = vm.toggleShowCameraGrid()
+                    showStatusPill(if (next) "Lưới căn 3×3: Bật" else "Lưới căn 3×3: Tắt")
+                },
+                onToggleSound = {
+                    val next = vm.toggleShutterSound()
+                    showStatusPill(if (next) "Âm thanh chụp: Bật" else "Âm thanh chụp: Im lặng")
+                },
+                onToggleAutoCrop = {
+                    val next = vm.toggleAutoCrop()
+                    showStatusPill(if (next) "Tự động cắt viền: Bật" else "Tự động cắt viền: Tắt")
+                },
+                onToggleAutoSnapLevel = {
+                    val next = vm.toggleAutoSnapLevel()
+                    showStatusPill(if (next) "Tự chụp khi ổn định: Bật" else "Tự chụp khi ổn định: Tắt")
+                },
+                onToggleAutoRotate = {
+                    val next = vm.toggleAutoRotate()
+                    showStatusPill(if (next) "Tự xoay chiều chữ: Bật" else "Tự xoay chiều chữ: Tắt")
+                },
+                onToggleEvSlider = {
+                    showEvSlider = !showEvSlider
+                },
+                onImportImages = {
+                    photoPickerLauncher.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+                },
+                onCycleFilter = {
+                    val next = vm.cycleDefaultFilter()
+                    showStatusPill("Bộ lọc: ${next.label}")
+                }
             )
-        }
 
-        // 1.5c. Vạch căn gáy sách 2 trang (Book Mode)
-        if (!isRetakeMode && scanTab == CameraScanTab.BOOK && !isReviewing && quickSendPhoto == null) {
-            BookSpineOverlay(modifier = Modifier.fillMaxSize())
-        }
-
-        // 1.6. Vòng báo lấy nét khi chạm (Tap-to-Focus)
-        focusTapOffset?.let { tap ->
-            FocusRingOverlay(center = tap, modifier = Modifier.fillMaxSize())
-        }
-
-        // 2. Chớp trắng nhẹ khi chụp
-        if (shutterFlashAlpha.value > 0f) {
+            // 2. KHUNG NGẮM TRỌN GÓC 4:3 (FIT_CENTER — mở rộng +67% chiều ngang so với toàn màn hình!)
             Box(
                 modifier = Modifier
-                    .fillMaxSize()
-                    .graphicsLayer { alpha = shutterFlashAlpha.value }
-                    .background(Color.White)
+                    .weight(1f)
+                    .fillMaxWidth()
+                    .background(Color.Black)
+            ) {
+                AndroidView(
+                    factory = { ctx ->
+                        @SuppressLint("ClickableViewAccessibility")
+                        val previewView = PreviewView(ctx).apply {
+                            layoutParams = ViewGroup.LayoutParams(
+                                ViewGroup.LayoutParams.MATCH_PARENT,
+                                ViewGroup.LayoutParams.MATCH_PARENT
+                            )
+                            scaleType = PreviewView.ScaleType.FIT_CENTER
+                            implementationMode = PreviewView.ImplementationMode.PERFORMANCE
+
+                            previewStreamState.observe(lifecycleOwner) { state ->
+                                if (state == PreviewView.StreamState.STREAMING) {
+                                    PerfMetrics.markCameraStreaming()
+                                }
+                            }
+
+                            val scaleDetector = ScaleGestureDetector(
+                                ctx,
+                                object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
+                                    override fun onScale(detector: ScaleGestureDetector): Boolean {
+                                        val cam = cameraControl ?: return false
+                                        val zs = cam.cameraInfo.zoomState.value ?: return false
+                                        val nextZoom = (zs.zoomRatio * detector.scaleFactor).coerceIn(zs.minZoomRatio, zs.maxZoomRatio.coerceAtMost(4f))
+                                        cam.cameraControl.setZoomRatio(nextZoom)
+                                        zoomRatio = nextZoom
+                                        return true
+                                    }
+                                }
+                            )
+
+                            setOnTouchListener { view, event ->
+                                scaleDetector.onTouchEvent(event)
+                                if (!scaleDetector.isInProgress && event.action == MotionEvent.ACTION_UP && event.pointerCount == 1) {
+                                    val point = meteringPointFactory.createPoint(event.x, event.y)
+                                    val action = FocusMeteringAction.Builder(
+                                        point,
+                                        FocusMeteringAction.FLAG_AF or FocusMeteringAction.FLAG_AE
+                                    ).setAutoCancelDuration(3, TimeUnit.SECONDS).build()
+                                    cameraControl?.cameraControl?.startFocusAndMetering(action)
+                                    focusTapOffset = Offset(event.x, event.y)
+                                    focusTapSeq++
+                                    view.performClick()
+                                    true
+                                } else {
+                                    true
+                                }
+                            }
+                        }
+                        previewViewRef = previewView
+                        previewView
+                    },
+                    modifier = Modifier.fillMaxSize()
+                )
+
+                // 2.1. Lưới căn 3×3 (tùy chọn bật trong menu cài đặt)
+                if (vm.showCameraGrid && !isReviewing && quickSendPhoto == null) {
+                    CameraGridOverlay(modifier = Modifier.fillMaxSize())
+                }
+
+                // 2.2. Khung nhận diện mép tài liệu thời gian thực (khớp 1:1 FIT_CENTER 4:3)
+                if (showLiveQuad && !isShooting && !isReviewing && quickSendPhoto == null) {
+                    LiveDocumentFrameOverlay(
+                        cornersNorm = liveCornersNorm,
+                        modifier = Modifier.fillMaxSize()
+                    )
+                }
+
+                // 2.3. Khung ngắm CCCD / Thẻ 2 mặt (tỉ lệ ISO ID-1 1.585:1)
+                if (!isRetakeMode && scanTab == CameraScanTab.ID_CARD && !isReviewing && quickSendPhoto == null) {
+                    IdCardGuideOverlay(
+                        hasFrontShot = vm.idCardFrontRaw != null,
+                        onClearFront = {
+                            vm.clearIdCardFront()
+                            showStatusPill("Đã hủy mặt trước — chụp lại bước 1/2")
+                        },
+                        modifier = Modifier.fillMaxSize()
+                    )
+                }
+
+                // 2.4. Vạch căn gáy sách 2 trang (Book Mode)
+                if (!isRetakeMode && scanTab == CameraScanTab.BOOK && !isReviewing && quickSendPhoto == null) {
+                    BookSpineOverlay(modifier = Modifier.fillMaxSize())
+                }
+
+                // 2.5. Vòng báo lấy nét khi chạm (Tap-to-Focus)
+                focusTapOffset?.let { tap ->
+                    FocusRingOverlay(center = tap, modifier = Modifier.fillMaxSize())
+                }
+
+                // 2.6. Chớp trắng nhẹ khi chụp
+                if (shutterFlashAlpha.value > 0f) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .graphicsLayer { alpha = shutterFlashAlpha.value }
+                            .background(Color.White)
+                    )
+                }
+
+                // 2.7. Cân bằng điện thoại & Auto-Snap fallback — CÔ LẬP hoàn toàn
+                LevelAndAutoSnapLayer(
+                    showIndicator = vm.showLevelIndicator,
+                    autoSnapEnabled = vm.isAutoSnapLevelEnabled && !vm.isAutoCropEnabled,
+                    cameraActive = !isShooting && !isReviewing && quickSendPhoto == null,
+                    onAutoSnap = { performShutter() },
+                    modifier = Modifier
+                        .padding(top = 10.dp, start = 12.dp)
+                        .align(Alignment.TopStart)
+                )
+
+                // 2.8. Status Pill / Retake Banner / Camera Guidance Pill gọn nhẹ
+                val guidanceMsg = if (showLiveQuad && !isShooting && !isReviewing && quickSendPhoto == null) {
+                    val g = liveCornersNorm?.guidance
+                    if (g != null && g != ScanGuidance.NONE && g != ScanGuidance.SEARCHING) g.message else null
+                } else null
+                val retakeHint = if (isRetakeMode) "Chụp thay thế trang" else null
+                val bannerText = statusPillText ?: guidanceMsg ?: retakeHint
+                val isReadyBanner = statusPillText == null && showLiveQuad && liveCornersNorm?.guidance == ScanGuidance.READY
+
+                androidx.compose.animation.AnimatedVisibility(
+                    visible = bannerText != null,
+                    enter = fadeIn(tween(120)),
+                    exit = fadeOut(tween(160)),
+                    modifier = Modifier
+                        .padding(top = 10.dp, start = 16.dp, end = 16.dp)
+                        .align(Alignment.TopCenter)
+                ) {
+                    Surface(
+                        shape = RoundedCornerShape(20.dp),
+                        color = if (isReadyBanner) Color(0xCC00897B) else Color.Black.copy(alpha = 0.72f)
+                    ) {
+                        Text(
+                            text = bannerText.orEmpty(),
+                            color = Color.White,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Medium,
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp)
+                        )
+                    }
+                }
+
+                // 2.9. Thanh chọn ống kính & góc rộng 1 chạm (0.6× Rộng | 1× | 2×) ngay đáy khung ngắm
+                if (!isReviewing && quickSendPhoto == null && lensOptions.size > 1) {
+                    CameraLensPillBar(
+                        options = lensOptions,
+                        activePhysicalCameraId = activePhysicalCameraId,
+                        currentZoomRatio = zoomRatio,
+                        onSelectLens = { opt ->
+                            if (opt.physicalCameraId == activePhysicalCameraId) {
+                                val cam = cameraControl
+                                val zs = cam?.cameraInfo?.zoomState?.value
+                                if (cam != null && zs != null) {
+                                    val target = opt.zoomRatio.coerceIn(zs.minZoomRatio, zs.maxZoomRatio.coerceAtMost(4f))
+                                    cam.cameraControl.setZoomRatio(target)
+                                    zoomRatio = target
+                                }
+                                showStatusPill(
+                                    if (opt.isUltraWide) "Góc siêu rộng ${opt.label} — ngồi chụp trọn tờ lớn"
+                                    else "Ống kính ${opt.label}"
+                                )
+                            } else {
+                                pendingTargetZoom = opt.zoomRatio
+                                activePhysicalCameraId = opt.physicalCameraId
+                                showStatusPill(
+                                    if (opt.isUltraWide) "Chuyển góc siêu rộng ${opt.label}…"
+                                    else "Chuyển về ống kính chính 1×"
+                                )
+                            }
+                        },
+                        modifier = Modifier
+                            .align(Alignment.BottomCenter)
+                            .padding(bottom = 12.dp)
+                    )
+                }
+
+                // 2.10. Thanh bù sáng EV gọn nhẹ (khi bật trong menu)
+                val expState = cameraControl?.cameraInfo?.exposureState
+                if (showEvSlider && expState != null && expState.isExposureCompensationSupported && !isReviewing) {
+                    val range = expState.exposureCompensationRange
+                    Surface(
+                        shape = RoundedCornerShape(16.dp),
+                        color = Color.Black.copy(alpha = 0.75f),
+                        modifier = Modifier
+                            .align(Alignment.BottomCenter)
+                            .padding(horizontal = 24.dp, vertical = 56.dp)
+                            .fillMaxWidth()
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text("EV", color = Color(0xFF00E676), fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                            Spacer(Modifier.width(8.dp))
+                            Slider(
+                                value = evIndex.toFloat(),
+                                onValueChange = { v ->
+                                    val idx = v.roundToInt().coerceIn(range.lower, range.upper)
+                                    evIndex = idx
+                                    cameraControl?.cameraControl?.setExposureCompensationIndex(idx)
+                                },
+                                valueRange = range.lower.toFloat()..range.upper.toFloat(),
+                                colors = SliderDefaults.colors(
+                                    thumbColor = Color(0xFF00E676),
+                                    activeTrackColor = Color(0xFF00BFA5)
+                                ),
+                                modifier = Modifier.weight(1f)
+                            )
+                            Text(
+                                text = if (evIndex > 0) "+$evIndex" else "$evIndex",
+                                color = Color.White,
+                                fontSize = 12.sp,
+                                modifier = Modifier.width(28.dp),
+                                textAlign = TextAlign.End
+                            )
+                        }
+                    }
+                }
+            }
+
+            // 3. BOTTOM CONTROLS: Nút Chụp CỐ ĐỊNH 100% ở giữa — tách biệt hẳn khỏi khung ngắm 4:3
+            BottomControlsBar(
+                scanTab = scanTab,
+                capturedCount = capturedPhotos.size,
+                latestPhoto = capturedPhotos.lastOrNull(),
+                isShooting = isShooting,
+                shutterScale = shutterButtonScale.value,
+                showImportWhenEmpty = !isRetakeMode,
+                isRetakeMode = isRetakeMode,
+                onSelectTab = { vm.updateCameraTab(it) },
+                onShutterClick = { performShutter() },
+                onImportImages = {
+                    photoPickerLauncher.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+                },
+                onOpenReview = {
+                    if (capturedPhotos.isNotEmpty()) {
+                        reviewStartIndex = capturedPhotos.size - 1
+                        isReviewing = true
+                    }
+                },
+                onFinish = {
+                    if (capturedPhotos.isNotEmpty()) {
+                        onFinishAndSend(QuickSendAction.NONE, null)
+                    }
+                }
             )
         }
 
-        // 3. Cân bằng điện thoại & Auto-Snap fallback (khi tắt nhận diện khung) — CÔ LẬP hoàn toàn
-        LevelAndAutoSnapLayer(
-            showIndicator = vm.showLevelIndicator,
-            autoSnapEnabled = vm.isAutoSnapLevelEnabled && !vm.isAutoCropEnabled,
-            cameraActive = !isShooting && !isReviewing && quickSendPhoto == null,
-            onAutoSnap = { performShutter() },
-            modifier = Modifier
-                .statusBarsPadding()
-                .padding(top = 64.dp, start = 16.dp)
-                .align(Alignment.TopStart)
-        )
-
-        // 4. TOP BAR gọn gàng: [X] bên trái — [Flash 4 chế độ] [Bộ lọc] [•••] bên phải
-        TopCameraBar(
-            flashMode = flashMode,
-            showMoreMenu = showMoreMenu,
-            showLevelIndicator = vm.showLevelIndicator,
-            showCameraGrid = vm.showCameraGrid,
-            isShutterSoundEnabled = vm.isShutterSoundEnabled,
-            isAutoCropEnabled = vm.isAutoCropEnabled,
-            isAutoSnapLevelEnabled = vm.isAutoSnapLevelEnabled,
-            isAutoRotateEnabled = vm.isAutoRotateEnabled,
-            showEvSlider = showEvSlider,
-            selectedFilter = vm.defaultFilter,
-            onClose = onClose,
-            onToggleFlash = {
-                val next = when (flashMode) {
-                    CameraFlashMode.OFF -> CameraFlashMode.ON
-                    CameraFlashMode.ON -> CameraFlashMode.AUTO
-                    CameraFlashMode.AUTO -> CameraFlashMode.TORCH
-                    CameraFlashMode.TORCH -> CameraFlashMode.OFF
-                }
-                flashMode = next
-                applyFlashMode(next, cameraControl, imageCapture)
-                showStatusPill(
-                    when (next) {
-                        CameraFlashMode.OFF -> "Flash: Tắt"
-                        CameraFlashMode.ON -> "Flash: Bật khi chụp"
-                        CameraFlashMode.AUTO -> "Flash: Tự động"
-                        CameraFlashMode.TORCH -> "Đèn pin: Sáng liên tục"
-                    }
-                )
-            },
-            onToggleMoreMenu = { showMoreMenu = !showMoreMenu },
-            onToggleLevel = {
-                val next = vm.toggleShowLevelIndicator()
-                showStatusPill(if (next) "Cân bằng điện thoại: Bật" else "Cân bằng điện thoại: Tắt")
-            },
-            onToggleCameraGrid = {
-                val next = vm.toggleShowCameraGrid()
-                showStatusPill(if (next) "Lưới căn 3×3: Bật" else "Lưới căn 3×3: Tắt")
-            },
-            onToggleSound = {
-                val next = vm.toggleShutterSound()
-                showStatusPill(if (next) "Âm thanh chụp: Bật" else "Âm thanh chụp: Im lặng")
-            },
-            onToggleAutoCrop = {
-                val next = vm.toggleAutoCrop()
-                showStatusPill(if (next) "Tự động cắt viền: Bật" else "Tự động cắt viền: Tắt")
-            },
-            onToggleAutoSnapLevel = {
-                val next = vm.toggleAutoSnapLevel()
-                showStatusPill(if (next) "Tự chụp khi ổn định: Bật" else "Tự chụp khi ổn định: Tắt")
-            },
-            onToggleAutoRotate = {
-                val next = vm.toggleAutoRotate()
-                showStatusPill(if (next) "Tự xoay chiều chữ: Bật" else "Tự xoay chiều chữ: Tắt")
-            },
-            onToggleEvSlider = {
-                showEvSlider = !showEvSlider
-            },
-            onImportImages = {
-                photoPickerLauncher.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
-            },
-            onCycleFilter = {
-                val next = vm.cycleDefaultFilter()
-                showStatusPill("Bộ lọc: ${next.label}")
-            }
-        )
-
-        // 4.5. Status Pill / Retake Banner / Camera Guidance Pill gọn nhẹ
-        val guidanceMsg = if (showLiveQuad && !isShooting && !isReviewing && quickSendPhoto == null) {
-            val g = liveCornersNorm?.guidance
-            if (g != null && g != ScanGuidance.NONE && g != ScanGuidance.SEARCHING) g.message else null
-        } else null
-        val retakeHint = if (isRetakeMode) "Chụp thay thế trang" else null
-        val bannerText = statusPillText ?: guidanceMsg ?: retakeHint
-        val isReadyBanner = statusPillText == null && showLiveQuad && liveCornersNorm?.guidance == ScanGuidance.READY
-
-        AnimatedVisibility(
-            visible = bannerText != null,
-            enter = fadeIn(tween(120)),
-            exit = fadeOut(tween(160)),
-            modifier = Modifier
-                .statusBarsPadding()
-                .padding(top = 62.dp)
-                .align(Alignment.TopCenter)
-        ) {
-            Surface(
-                shape = RoundedCornerShape(20.dp),
-                color = if (isReadyBanner) Color(0xCC00897B) else Color.Black.copy(alpha = 0.72f)
-            ) {
-                Text(
-                    text = bannerText.orEmpty(),
-                    color = Color.White,
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.Medium,
-                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp)
-                )
-            }
-        }
-
-        // Nhãn Zoom (khi phóng to > 1.05x) & Thanh bù sáng EV gọn nhẹ (khi bật trong menu)
-        if (zoomRatio > 1.05f && !isReviewing) {
-            Surface(
-                shape = RoundedCornerShape(12.dp),
-                color = Color.Black.copy(alpha = 0.6f),
-                modifier = Modifier
-                    .align(Alignment.BottomCenter)
-                    .padding(bottom = 178.dp)
-                    .clip(RoundedCornerShape(12.dp))
-                    .clickable {
-                        cameraControl?.cameraControl?.setZoomRatio(1f)
-                        zoomRatio = 1f
-                    }
-            ) {
-                Text(
-                    text = String.format(Locale.US, "%.1f×", zoomRatio),
-                    color = Color(0xFF00E676),
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.Bold,
-                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
-                )
-            }
-        }
-
-        val expState = cameraControl?.cameraInfo?.exposureState
-        if (showEvSlider && expState != null && expState.isExposureCompensationSupported && !isReviewing) {
-            val range = expState.exposureCompensationRange
-            Surface(
-                shape = RoundedCornerShape(16.dp),
-                color = Color.Black.copy(alpha = 0.72f),
-                modifier = Modifier
-                    .align(Alignment.BottomCenter)
-                    .padding(horizontal = 28.dp, vertical = 172.dp)
-                    .fillMaxWidth()
-            ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 4.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text("EV", color = Color(0xFF00E676), fontSize = 12.sp, fontWeight = FontWeight.Bold)
-                    Spacer(Modifier.width(8.dp))
-                    Slider(
-                        value = evIndex.toFloat(),
-                        onValueChange = { v ->
-                            val idx = v.roundToInt().coerceIn(range.lower, range.upper)
-                            evIndex = idx
-                            cameraControl?.cameraControl?.setExposureCompensationIndex(idx)
-                        },
-                        valueRange = range.lower.toFloat()..range.upper.toFloat(),
-                        colors = SliderDefaults.colors(
-                            thumbColor = Color(0xFF00E676),
-                            activeTrackColor = Color(0xFF00BFA5)
-                        ),
-                        modifier = Modifier.weight(1f)
-                    )
-                    Text(
-                        text = if (evIndex > 0) "+$evIndex" else "$evIndex",
-                        color = Color.White,
-                        fontSize = 12.sp,
-                        modifier = Modifier.width(28.dp),
-                        textAlign = TextAlign.End
-                    )
-                }
-            }
-        }
-
-        // 4.8. Chỉ báo đang xử lý nền (tách sách 2 trang / nhập ảnh)
+        // 4. Chỉ báo đang xử lý nền (tách sách 2 trang / nhập ảnh)
         val busyLabel = vm.busy
         if (busyLabel != null && !isReviewing) {
             Surface(
@@ -913,34 +1015,6 @@ fun CameraScannerScreen(
                 }
             }
         }
-
-        // 5. BOTTOM CONTROLS: Nút Chụp CỐ ĐỊNH 100% ở giữa; Trái = Nhập ảnh / Thumbnail; Phải = Hoàn thành
-        BottomControlsBar(
-            scanTab = scanTab,
-            capturedCount = capturedPhotos.size,
-            latestPhoto = capturedPhotos.lastOrNull(),
-            isShooting = isShooting,
-            shutterScale = shutterButtonScale.value,
-            showImportWhenEmpty = !isRetakeMode,
-            isRetakeMode = isRetakeMode,
-            onSelectTab = { vm.updateCameraTab(it) },
-            onShutterClick = { performShutter() },
-            onImportImages = {
-                photoPickerLauncher.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
-            },
-            onOpenReview = {
-                if (capturedPhotos.isNotEmpty()) {
-                    reviewStartIndex = capturedPhotos.size - 1
-                    isReviewing = true
-                }
-            },
-            onFinish = {
-                if (capturedPhotos.isNotEmpty()) {
-                    onFinishAndSend(QuickSendAction.NONE, null)
-                }
-            },
-            modifier = Modifier.align(Alignment.BottomCenter)
-        )
 
         // 6. Thanh 1 chạm gửi nhanh cho Chụp đơn (2 chạm: Chụp -> Gửi PDF / Gửi Ảnh)
         if (quickSendPhoto != null) {
@@ -1279,8 +1353,11 @@ private fun TopCameraBar(
     isAutoRotateEnabled: Boolean,
     showEvSlider: Boolean,
     selectedFilter: DocumentFilter,
+    resolutionMode: CameraResolutionMode,
     onClose: () -> Unit,
     onToggleFlash: () -> Unit,
+    onCycleResolution: () -> Unit,
+    onSelectResolution: (CameraResolutionMode) -> Unit,
     onToggleMoreMenu: () -> Unit,
     onToggleLevel: () -> Unit,
     onToggleCameraGrid: () -> Unit,
@@ -1295,8 +1372,9 @@ private fun TopCameraBar(
     Row(
         modifier = Modifier
             .fillMaxWidth()
+            .background(Color.Black)
             .statusBarsPadding()
-            .padding(horizontal = 8.dp, vertical = 6.dp),
+            .padding(horizontal = 6.dp, vertical = 4.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.SpaceBetween
     ) {
@@ -1304,9 +1382,9 @@ private fun TopCameraBar(
             Icon(Icons.Default.Close, contentDescription = "Đóng", tint = Color.White)
         }
 
-        Row(verticalAlignment = Alignment.CenterVertically) {
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
             // Flash (4 chế độ: OFF / ON / AUTO / TORCH)
-            IconButton(onClick = onToggleFlash) {
+            IconButton(onClick = onToggleFlash, modifier = Modifier.size(38.dp)) {
                 val iconRes = when (flashMode) {
                     CameraFlashMode.OFF -> R.drawable.ic_flash_off
                     CameraFlashMode.ON, CameraFlashMode.TORCH -> R.drawable.ic_flash_on
@@ -1321,27 +1399,44 @@ private fun TopCameraBar(
                     painter = painterResource(iconRes),
                     contentDescription = "Flash",
                     tint = tint,
-                    modifier = Modifier.size(24.dp)
+                    modifier = Modifier.size(22.dp)
+                )
+            }
+
+            // Nút 1 chạm chọn Độ phân giải chụp (HD Nhỏ / FHD Vừa / MAX To Siêu nét)
+            Surface(
+                shape = RoundedCornerShape(14.dp),
+                color = if (resolutionMode == CameraResolutionMode.ULTRA) Color(0x5500BFA5) else Color(0xFF262626),
+                modifier = Modifier
+                    .clip(RoundedCornerShape(14.dp))
+                    .clickable(onClick = onCycleResolution)
+            ) {
+                Text(
+                    text = resolutionMode.badge,
+                    color = if (resolutionMode == CameraResolutionMode.ULTRA) Color(0xFF00E676) else Color.White,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp)
                 )
             }
 
             // Nút đổi nhanh Bộ lọc (hiện nhãn nhỏ rõ ràng đang dùng lọc nào)
             Surface(
                 shape = RoundedCornerShape(14.dp),
-                color = if (selectedFilter != DocumentFilter.ORIGINAL) Color(0x5500BFA5) else Color.Black.copy(alpha = 0.4f),
+                color = if (selectedFilter != DocumentFilter.ORIGINAL) Color(0x5500BFA5) else Color(0xFF262626),
                 modifier = Modifier
                     .clip(RoundedCornerShape(14.dp))
                     .clickable(onClick = onCycleFilter)
             ) {
                 Row(
-                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                    modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Icon(
                         painter = painterResource(R.drawable.ic_filter_magic),
                         contentDescription = "Bộ lọc",
                         tint = if (selectedFilter != DocumentFilter.ORIGINAL) Color(0xFF00E676) else Color.White,
-                        modifier = Modifier.size(16.dp)
+                        modifier = Modifier.size(15.dp)
                     )
                     Spacer(Modifier.width(4.dp))
                     Text(
@@ -1355,13 +1450,24 @@ private fun TopCameraBar(
 
             // Menu cài đặt gọn
             Box {
-                IconButton(onClick = onToggleMoreMenu) {
+                IconButton(onClick = onToggleMoreMenu, modifier = Modifier.size(38.dp)) {
                     Icon(Icons.Default.MoreVert, contentDescription = "Cài đặt máy ảnh", tint = Color.White)
                 }
                 DropdownMenu(
                     expanded = showMoreMenu,
                     onDismissRequest = onToggleMoreMenu
                 ) {
+                    CameraResolutionMode.entries.forEach { mode ->
+                        DropdownMenuItem(
+                            text = {
+                                Text(
+                                    text = "Phân giải: ${mode.label} (${mode.badge})" + if (resolutionMode == mode) " ✓" else "",
+                                    fontWeight = if (resolutionMode == mode) FontWeight.Bold else FontWeight.Normal
+                                )
+                            },
+                            onClick = { onSelectResolution(mode); onToggleMoreMenu() }
+                        )
+                    }
                     DropdownMenuItem(
                         text = { Text("Nhập ảnh từ Thư viện") },
                         onClick = { onToggleMoreMenu(); onImportImages() }
@@ -1588,9 +1694,9 @@ private fun BottomControlsBar(
     Column(
         modifier = modifier
             .fillMaxWidth()
-            .background(Color.Black.copy(alpha = 0.55f))
+            .background(Color.Black)
             .navigationBarsPadding()
-            .padding(top = 10.dp, bottom = 18.dp),
+            .padding(top = 8.dp, bottom = 14.dp),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
         // 4 chế độ quét cốt lõi: [Đơn] | [Liên tục] | [CCCD/Thẻ] | [Sách 2 trang]
@@ -1854,32 +1960,12 @@ private fun LiveDocumentFrameOverlay(
         val h = size.height
         if (w <= 0f || h <= 0f) return@Canvas
 
-        // Tính tỉ lệ động theo đúng khung hình thật của ImageAnalysis sau xoay (4:3, 16:9...)
+        // Tính tọa độ chuẩn FIT_CENTER (hiển thị trọn 100% khung cảm biến 4:3 — khớp tuyệt đối với PreviewView.ScaleType.FIT_CENTER)
         val camW = target.frameWidth.toFloat().coerceAtLeast(1f)
         val camH = target.frameHeight.toFloat().coerceAtLeast(1f)
-        val camAspect = camW / camH
-        val viewAspect = w / h
+        val vp = CameraLensHelper.computeFitCenterViewport(w, h, camW, camH)
 
-        val scaledW: Float
-        val scaledH: Float
-        val offX: Float
-        val offY: Float
-
-        if (viewAspect < camAspect) {
-            val scale = h / camH
-            scaledW = camW * scale
-            scaledH = h
-            offX = -(scaledW - w) / 2f
-            offY = 0f
-        } else {
-            val scale = w / camW
-            scaledW = w
-            scaledH = camH * scale
-            offX = 0f
-            offY = -(scaledH - h) / 2f
-        }
-
-        fun mapPoint(nx: Float, ny: Float): Offset = Offset(nx * scaledW + offX, ny * scaledH + offY)
+        fun mapPoint(nx: Float, ny: Float): Offset = Offset(nx * vp.width + vp.left, ny * vp.height + vp.top)
 
         val p1 = mapPoint(tlX, tlY)
         val p2 = mapPoint(trX, trY)
@@ -1924,13 +2010,14 @@ private fun LiveDocumentFrameOverlay(
 @Composable
 private fun CameraGridOverlay(modifier: Modifier = Modifier) {
     Canvas(modifier = modifier) {
+        val vp = CameraLensHelper.computeFitCenterViewport(size.width, size.height, 3f, 4f)
         val color = Color.White.copy(alpha = 0.34f)
         val stroke = 1.dp.toPx()
         for (i in 1..2) {
-            val x = size.width * i / 3f
-            drawLine(color, Offset(x, 0f), Offset(x, size.height), strokeWidth = stroke)
-            val y = size.height * i / 3f
-            drawLine(color, Offset(0f, y), Offset(size.width, y), strokeWidth = stroke)
+            val x = vp.left + vp.width * i / 3f
+            drawLine(color, Offset(x, vp.top), Offset(x, vp.top + vp.height), strokeWidth = stroke)
+            val y = vp.top + vp.height * i / 3f
+            drawLine(color, Offset(vp.left, y), Offset(vp.left + vp.width, y), strokeWidth = stroke)
         }
     }
 }
@@ -2117,7 +2204,7 @@ private fun BookSpineOverlay(modifier: Modifier = Modifier) {
             color = Color.Black.copy(alpha = 0.68f),
             modifier = Modifier
                 .align(Alignment.BottomCenter)
-                .padding(bottom = 178.dp, start = 20.dp, end = 20.dp)
+                .padding(bottom = 52.dp, start = 20.dp, end = 20.dp)
         ) {
             Text(
                 text = "Căn gáy sách vào vạch đứt · 1 lần chụp tách 2 trang phẳng",
@@ -2127,6 +2214,58 @@ private fun BookSpineOverlay(modifier: Modifier = Modifier) {
                 textAlign = TextAlign.Center,
                 modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
             )
+        }
+    }
+}
+
+// =========================================================================
+// THANH CHỌN ỐNG KÍNH / GÓC SIÊU RỘNG 1 CHẠM (0.6× | 1× | 2×)
+// =========================================================================
+@Composable
+private fun CameraLensPillBar(
+    options: List<CameraLensOption>,
+    activePhysicalCameraId: String?,
+    currentZoomRatio: Float,
+    onSelectLens: (CameraLensOption) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Surface(
+        shape = RoundedCornerShape(22.dp),
+        color = Color.Black.copy(alpha = 0.65f),
+        modifier = modifier
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 6.dp, vertical = 4.dp),
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            options.forEach { opt ->
+                val isSelected = if (opt.physicalCameraId != null) {
+                    activePhysicalCameraId == opt.physicalCameraId
+                } else {
+                    activePhysicalCameraId == null && kotlin.math.abs(currentZoomRatio - opt.zoomRatio) < 0.16f
+                }
+                val displayText = if (isSelected && opt.physicalCameraId == null && kotlin.math.abs(currentZoomRatio - opt.zoomRatio) >= 0.08f) {
+                    CameraLensHelper.formatZoomLabel(currentZoomRatio)
+                } else {
+                    opt.label
+                }
+                Surface(
+                    shape = CircleShape,
+                    color = if (isSelected) Color(0xFF00BFA5) else Color.Transparent,
+                    modifier = Modifier
+                        .clip(CircleShape)
+                        .clickable { onSelectLens(opt) }
+                ) {
+                    Text(
+                        text = displayText,
+                        color = if (isSelected) Color.White else Color.White.copy(alpha = 0.85f),
+                        fontSize = 11.sp,
+                        fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                    )
+                }
+            }
         }
     }
 }

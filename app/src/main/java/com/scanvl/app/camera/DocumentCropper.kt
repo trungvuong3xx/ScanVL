@@ -175,6 +175,8 @@ object DocumentCropper {
         signatures: List<SignaturePlacement> = emptyList(),
         watermark: WatermarkSpec? = null,
         signatureDir: File? = null,
+        rawDecodeMaxEdge: Int = RAW_DECODE_MAX_EDGE,
+        outputMaxEdge: Int = ExportQuality.HIGH.maxEdgePx,
         jpegQuality: Int = 93
     ): ProcessPhotoResult? {
         val startMs = SystemClock.elapsedRealtime()
@@ -184,7 +186,7 @@ object DocumentCropper {
 
         // Fast-path đổi bộ lọc / thanh trượt / overlay: nếu đã có ảnh trung gian `_trimmed` hợp lệ -> bỏ qua warp (< 80ms)!
         if (reuseTrimmedIfValid && trimmedFile != null && trimmedFile.exists()) {
-            val (trimmedBmp, _) = decodeBoundedBitmap(trimmedFile, ExportQuality.HIGH.maxEdgePx)
+            val (trimmedBmp, _) = decodeBoundedBitmap(trimmedFile, outputMaxEdge)
             if (trimmedBmp != null) {
                 try {
                     val aspect = trimmedBmp.width.toFloat() / trimmedBmp.height.coerceAtLeast(1).toFloat()
@@ -222,7 +224,7 @@ object DocumentCropper {
             }
         }
 
-        val (source, normalizedRaw) = decodeBoundedBitmap(rawFile, RAW_DECODE_MAX_EDGE)
+        val (source, normalizedRaw) = decodeBoundedBitmap(rawFile, rawDecodeMaxEdge)
         if (source == null) return null
 
         try {
@@ -291,11 +293,11 @@ object DocumentCropper {
             var curvedHint = false
             val (warped, aspect3d) = if (wasCropped) {
                 if (dewarpCurved) {
-                    CurvedPageDewarper.dewarpBitmap(source, resolvedCorners!!, ExportQuality.HIGH.maxEdgePx)
+                    CurvedPageDewarper.dewarpBitmap(source, resolvedCorners!!, outputMaxEdge)
                 } else {
                     val bow = estimateCurvatureFast(source, resolvedCorners!!)
                     curvedHint = bow >= 0.028f
-                    PerspectiveRectifier.warpBitmap(source, resolvedCorners, ExportQuality.HIGH.maxEdgePx)
+                    PerspectiveRectifier.warpBitmap(source, resolvedCorners, outputMaxEdge)
                 }
             } else {
                 source to (source.width.toFloat() / source.height.coerceAtLeast(1).toFloat())

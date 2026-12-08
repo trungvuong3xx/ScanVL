@@ -983,4 +983,23 @@ class DocumentCropperTest {
         )
         assertEquals("2026_12_08 09h05", ymdTime.format(ts))
     }
+
+    @Test
+    fun case21_fitCenterViewportShowsFull4x3WidthAndResolutionTiersOrdered() {
+        // Màn hình 20:9 (vùng khung ngắm 1080×1750) với cảm biến dọc 3:4 (3000×4000) -> FIT_CENTER giữ 100% chiều ngang 1080px!
+        val vp = CameraLensHelper.computeFitCenterViewport(1080f, 1750f, 3000f, 4000f)
+        assertEquals(0f, vp.left, 0.5f)
+        assertEquals(1080f, vp.width, 0.5f)
+        assertEquals(1440f, vp.height, 0.5f)
+        assertEquals(155f, vp.top, 0.5f)
+
+        // Kiểm tra 3 mức phân giải Camera sắp xếp tăng dần rõ rệt
+        val compact = com.scanvl.app.data.CameraResolutionMode.COMPACT
+        val standard = com.scanvl.app.data.CameraResolutionMode.STANDARD
+        val ultra = com.scanvl.app.data.CameraResolutionMode.ULTRA
+        assertTrue(compact.outputMaxEdge < standard.outputMaxEdge && standard.outputMaxEdge < ultra.outputMaxEdge)
+        assertEquals("0.6×", CameraLensHelper.formatZoomLabel(0.6f))
+        assertEquals("1×", CameraLensHelper.formatZoomLabel(1.0f))
+        assertEquals("2×", CameraLensHelper.formatZoomLabel(2.0f))
+    }
 }

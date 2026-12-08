@@ -15,6 +15,7 @@ import com.scanvl.app.camera.DocumentOrientationDetector
 import com.scanvl.app.camera.IdCardComposer
 import com.scanvl.app.camera.NormPoint
 import com.scanvl.app.camera.PageAnnotationRenderer
+import com.scanvl.app.data.CameraResolutionMode
 import com.scanvl.app.data.CameraScanTab
 import com.scanvl.app.data.CameraSession
 import com.scanvl.app.data.CapturedPhoto
@@ -107,6 +108,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     var isAutoRotateEnabled by mutableStateOf(store.isAutoRotateEnabled)
         private set
     var defaultFilter by mutableStateOf(store.defaultFilter)
+        private set
+    var cameraResolutionMode by mutableStateOf(store.cameraResolutionMode)
         private set
 
     var cameraSession by mutableStateOf(
@@ -263,6 +266,19 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val next = all[(all.indexOf(defaultFilter) + 1) % all.size]
         defaultFilter = next
         store.defaultFilter = next
+        return next
+    }
+
+    fun updateCameraResolutionMode(mode: CameraResolutionMode) {
+        cameraResolutionMode = mode
+        store.cameraResolutionMode = mode
+    }
+
+    fun cycleCameraResolutionMode(): CameraResolutionMode {
+        val all = CameraResolutionMode.entries
+        val next = all[(all.indexOf(cameraResolutionMode) + 1) % all.size]
+        cameraResolutionMode = next
+        store.cameraResolutionMode = next
         return next
     }
 
@@ -694,6 +710,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
             val outFile = File(snapshot.rawFile.parentFile, snapshot.rawFile.nameWithoutExtension + "_out.jpg")
             val trimFile = snapshot.trimmedFile ?: File(snapshot.rawFile.parentFile, snapshot.rawFile.nameWithoutExtension + "_trim.jpg")
+            val resMode = cameraResolutionMode
             val result = DocumentCropper.renderFromRaw(
                 rawFile = snapshot.rawFile,
                 outFile = outFile,
@@ -705,7 +722,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 trimmedFile = trimFile,
                 reuseTrimmedIfValid = reuseTrimmed,
                 detectOrientation = detectOrientation,
-                adjustments = adjustments
+                adjustments = adjustments,
+                rawDecodeMaxEdge = resMode.rawDecodeMaxEdge,
+                outputMaxEdge = resMode.outputMaxEdge,
+                jpegQuality = resMode.jpegQuality
             )
 
             withContext(Dispatchers.Main) {
