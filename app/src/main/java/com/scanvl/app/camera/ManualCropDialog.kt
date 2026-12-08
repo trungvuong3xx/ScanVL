@@ -52,8 +52,10 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.PathFillType
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
@@ -275,7 +277,18 @@ fun ManualCropDialog(
                             if (imageRect.width <= 1f || imageRect.height <= 1f) return@Canvas
                             val pts = Array(4) { i -> normToScreen(corners[i], imageRect) }
 
-                            // Phủ tối nhẹ vùng bên ngoài tài liệu (bằng path even-odd hoặc fill mờ bên trong)
+                            // Phủ tối vùng bên ngoài tứ giác (EvenOdd mask như CamScanner -> phân tách vùng giữ lại cực rõ!)
+                            val dimMask = Path().apply {
+                                fillType = PathFillType.EvenOdd
+                                addRect(imageRect)
+                                moveTo(pts[0].x, pts[0].y)
+                                lineTo(pts[1].x, pts[1].y)
+                                lineTo(pts[2].x, pts[2].y)
+                                lineTo(pts[3].x, pts[3].y)
+                                close()
+                            }
+                            drawPath(dimMask, color = Color.Black.copy(alpha = 0.52f))
+
                             val quadPath = Path().apply {
                                 moveTo(pts[0].x, pts[0].y)
                                 lineTo(pts[1].x, pts[1].y)
@@ -283,27 +296,32 @@ fun ManualCropDialog(
                                 lineTo(pts[3].x, pts[3].y)
                                 close()
                             }
-                            drawPath(quadPath, color = Color(0x2200BFA5))
-                            drawPath(quadPath, color = Color(0xFF00E676), style = Stroke(width = 2.4.dp.toPx()))
+                            drawPath(quadPath, color = Color(0xFF00E676), style = Stroke(width = 2.6.dp.toPx()))
 
-                            // Vẽ 4 thanh tròn nhỏ ở giữa cạnh
+                            // Vẽ 4 thanh kéo trung điểm hình viên thuốc xoay theo góc cạnh (dễ kéo cả cạnh song song!)
                             for (e in 0..3) {
-                                val mid = Offset(
-                                    (pts[e].x + pts[(e + 1) % 4].x) * 0.5f,
-                                    (pts[e].y + pts[(e + 1) % 4].y) * 0.5f
-                                )
+                                val pA = pts[e]
+                                val pB = pts[(e + 1) % 4]
+                                val mid = Offset((pA.x + pB.x) * 0.5f, (pA.y + pB.y) * 0.5f)
+                                val deg = Math.toDegrees(kotlin.math.atan2((pB.y - pA.y).toDouble(), (pB.x - pA.x).toDouble())).toFloat()
                                 val isActive = activeHandle == 4 + e
-                                drawCircle(
-                                    color = if (isActive) Color(0xFF00E676) else Color.White,
-                                    radius = if (isActive) 8.dp.toPx() else 6.dp.toPx(),
-                                    center = mid
-                                )
-                                drawCircle(
-                                    color = Color(0xFF00BFA5),
-                                    radius = if (isActive) 8.dp.toPx() else 6.dp.toPx(),
-                                    center = mid,
-                                    style = Stroke(width = 2.dp.toPx())
-                                )
+                                val pillW = if (isActive) 26.dp.toPx() else 22.dp.toPx()
+                                val pillH = if (isActive) 9.dp.toPx() else 7.5.dp.toPx()
+                                rotate(degrees = deg, pivot = mid) {
+                                    drawRoundRect(
+                                        color = if (isActive) Color(0xFF00E676) else Color.White,
+                                        topLeft = Offset(mid.x - pillW * 0.5f, mid.y - pillH * 0.5f),
+                                        size = androidx.compose.ui.geometry.Size(pillW, pillH),
+                                        cornerRadius = androidx.compose.ui.geometry.CornerRadius(pillH * 0.5f)
+                                    )
+                                    drawRoundRect(
+                                        color = Color(0xFF00BFA5),
+                                        topLeft = Offset(mid.x - pillW * 0.5f, mid.y - pillH * 0.5f),
+                                        size = androidx.compose.ui.geometry.Size(pillW, pillH),
+                                        cornerRadius = androidx.compose.ui.geometry.CornerRadius(pillH * 0.5f),
+                                        style = Stroke(width = 2.dp.toPx())
+                                    )
+                                }
                             }
 
                             // Vẽ 4 điểm kéo góc lớn rõ ràng

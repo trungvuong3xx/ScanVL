@@ -1,11 +1,20 @@
 package com.scanvl.app.ui
 
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.calculatePan
+import androidx.compose.foundation.gestures.calculateZoom
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.waitForUpOrCancellation
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -69,6 +78,7 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -79,10 +89,13 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.res.painterResource
@@ -94,13 +107,20 @@ import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
+import coil.request.ImageRequest
 import com.scanvl.app.AppViewModel
 import com.scanvl.app.R
 import com.scanvl.app.camera.CameraScannerScreen
+import com.scanvl.app.camera.DocumentCornersNorm
+import com.scanvl.app.camera.ManualCropDialog
 import com.scanvl.app.data.CameraScanTab
+import com.scanvl.app.data.CapturedPhoto
+import com.scanvl.app.data.DocumentFilter
 import com.scanvl.app.data.DocumentStore
 import com.scanvl.app.data.ExportQuality
+import com.scanvl.app.data.PdfPageSize
 import com.scanvl.app.data.QuickSendAction
 import com.scanvl.app.data.ScanDoc
 import com.scanvl.app.data.ScanPage
@@ -163,12 +183,27 @@ fun ScanVLApp(
     val openDoc = vm.doc(vm.openDocId)?.takeIf { !it.isInTrash }
     BackHandler(enabled = openDoc != null) { vm.selectDoc(null) }
 
+    // U3: Trình chọn ảnh từ Thư viện (Android Photo Picker — 0 quyền bộ nhớ!)
+    val homeImportLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.PickMultipleVisualMedia(maxItems = 20)
+    ) { uris ->
+        if (uris.isNotEmpty()) vm.importGalleryToDoc(uris, targetDocId = null)
+    }
+    val docImportLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.PickMultipleVisualMedia(maxItems = 20)
+    ) { uris ->
+        if (uris.isNotEmpty() && openDoc != null) vm.importGalleryToDoc(uris, targetDocId = openDoc.id)
+    }
+
     if (openDoc == null) {
         HomeScreen(
             vm = vm,
             snackbar = snackbar,
             onScanSingle = { vm.openCamera(CameraScanTab.SINGLE, null) },
             onScanBatch = { vm.openCamera(CameraScanTab.BATCH, null) },
+            onImportImages = {
+                homeImportLauncher.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+            },
             onOpen = { vm.selectDoc(it.id) },
             onRename = { renameTarget = it },
             onTrash = { doc ->
@@ -186,16 +221,36 @@ fun ScanVLApp(
             doc = openDoc,
             busy = vm.busy,
             quality = vm.exportQuality,
+            pdfPageSize = vm.pdfPageSize,
+            pdfAddMargin = vm.pdfAddMargin,
             canUndo = vm.canUndo,
             canRedo = vm.canRedo,
             snackbar = snackbar,
             fileOf = { page -> vm.store.pageFile(openDoc.id, page) },
+            rawFileOf = { page -> vm.store.rawPageFile(openDoc.id, page) },
             onBack = { vm.selectDoc(null) },
             onRename = { renameTarget = openDoc },
             onUndo = { vm.undo() },
             onRedo = { vm.redo() },
             onQualityChange = { vm.updateQuality(it) },
+            onPdfPageSizeChange = { vm.updatePdfPageSize(it) },
+            onTogglePdfMargin = { vm.togglePdfAddMargin() },
             onAddPages = { vm.openCamera(CameraScanTab.BATCH, openDoc.id) },
+            onImportMoreImages = {
+                docImportLauncher.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+            },
+            onRetakePage = { pageId -> vm.openCameraForRetake(openDoc.id, pageId) },
+            onUpdatePageCorners = { pageId, corners -> vm.updateSavedPageCorners(openDoc.id, pageId, corners) },
+            onApplyPageFilter = { pageId, filter -> vm.applySavedPageFilter(openDoc.id, pageId, filter) },
+            onApplyFilterToAll = { filter -> vm.applyFilterToAllSavedPages(openDoc.id, filter) },
+            onToggleCurvedDewarp = { pageId -> vm.toggleSavedPageCurvedDewarp(openDoc.id, pageId) },
+            onAutoOrientPage = { pageId ->
+                vm.autoOrientSavedPage(openDoc.id, pageId) { delta ->
+                    if (delta == 0) {
+                        scope.launch { snackbar.showSnackbar("Trang đã đúng chiều đọc", duration = SnackbarDuration.Short) }
+                    }
+                }
+            },
             onTrashDoc = {
                 vm.moveToTrash(openDoc.id)?.let { trashed ->
                     showUndo("Đã chuyển \"${trashed.title}\" vào Thùng rác") {
@@ -237,6 +292,7 @@ private fun HomeScreen(
     snackbar: SnackbarHostState,
     onScanSingle: () -> Unit,
     onScanBatch: () -> Unit,
+    onImportImages: () -> Unit,
     onOpen: (ScanDoc) -> Unit,
     onRename: (ScanDoc) -> Unit,
     onTrash: (ScanDoc) -> Unit,
@@ -264,6 +320,13 @@ private fun HomeScreen(
                 },
                 actions = {
                     if (tab == HomeTab.DOCS) {
+                        IconButton(onClick = onImportImages) {
+                            Icon(
+                                painter = painterResource(R.drawable.ic_image),
+                                contentDescription = "Nhập ảnh từ Thư viện",
+                                modifier = Modifier.size(22.dp)
+                            )
+                        }
                         IconButton(onClick = {
                             if (searchOpen) {
                                 vm.searchQuery = ""
@@ -345,7 +408,8 @@ private fun HomeScreen(
                     !vm.loaded -> Unit
                     activeDocs.isEmpty() -> EmptyStateView(
                         hasSearch = vm.searchQuery.isNotBlank(),
-                        onScanBatch = onScanBatch
+                        onScanBatch = onScanBatch,
+                        onImportImages = onImportImages
                     )
                     else -> LazyVerticalGrid(
                         columns = GridCells.Fixed(2),
@@ -364,6 +428,7 @@ private fun HomeScreen(
                                 formattedDate = remember(doc.createdAt) { dateFormat.format(Date(doc.createdAt)) },
                                 thumbFile = thumbFile,
                                 thumbRotation = firstPage?.rotation ?: 0,
+                                thumbCacheKey = firstPage?.let { "${it.id}_${it.revision}" },
                                 onOpen = { onOpen(doc) },
                                 onRename = { onRename(doc) },
                                 onTrash = { onTrash(doc) },
@@ -392,6 +457,7 @@ private fun DocGridCard(
     formattedDate: String,
     thumbFile: File?,
     thumbRotation: Int,
+    thumbCacheKey: String? = null,
     onOpen: () -> Unit,
     onRename: () -> Unit,
     onTrash: () -> Unit,
@@ -416,6 +482,7 @@ private fun DocGridCard(
                 PageThumb(
                     file = thumbFile,
                     rotation = thumbRotation,
+                    cacheKey = thumbCacheKey,
                     modifier = Modifier.fillMaxSize()
                 )
                 Surface(
@@ -650,22 +717,33 @@ private fun TrashListView(
 }
 
 @Composable
-private fun EmptyStateView(hasSearch: Boolean, onScanBatch: () -> Unit) {
+private fun EmptyStateView(
+    hasSearch: Boolean,
+    onScanBatch: () -> Unit,
+    onImportImages: () -> Unit
+) {
     Box(Modifier.fillMaxSize().padding(32.dp), contentAlignment = Alignment.Center) {
         Column(horizontalAlignment = Alignment.CenterHorizontally) {
             Text(
                 if (hasSearch) "Không tìm thấy tài liệu phù hợp."
-                else "Chưa có tài liệu nào.\nBấm Scan để chụp và xuất PDF siêu tốc.",
+                else "Chưa có tài liệu nào.\nBấm Scan để chụp hoặc nhập ảnh từ thư viện.",
                 style = MaterialTheme.typography.bodyLarge,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 textAlign = TextAlign.Center
             )
             if (!hasSearch) {
                 Spacer(Modifier.height(16.dp))
-                OutlinedButton(onClick = onScanBatch, shape = RoundedCornerShape(14.dp)) {
-                    Icon(painter = painterResource(R.drawable.ic_scanner), contentDescription = null, modifier = Modifier.size(20.dp))
-                    Spacer(Modifier.width(8.dp))
-                    Text("Quét ngay")
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Button(onClick = onScanBatch, shape = RoundedCornerShape(14.dp)) {
+                        Icon(painter = painterResource(R.drawable.ic_scanner), contentDescription = null, modifier = Modifier.size(19.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Quét ngay")
+                    }
+                    OutlinedButton(onClick = onImportImages, shape = RoundedCornerShape(14.dp)) {
+                        Icon(painter = painterResource(R.drawable.ic_image), contentDescription = null, modifier = Modifier.size(19.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Nhập ảnh")
+                    }
                 }
             }
         }
@@ -673,7 +751,7 @@ private fun EmptyStateView(hasSearch: Boolean, onScanBatch: () -> Unit) {
 }
 
 // =====================================================================
-// MÀN HÌNH XEM LẠI / CHỈNH NHANH → GỬI 1 CHẠM
+// MÀN HÌNH XEM LẠI / CHỈNH SỬA KHÔNG PHÁ HỦY (U3, U5, U6, U8) → GỬI 1 CHẠM
 // =====================================================================
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -681,16 +759,28 @@ private fun EditorScreen(
     doc: ScanDoc,
     busy: String?,
     quality: ExportQuality,
+    pdfPageSize: PdfPageSize,
+    pdfAddMargin: Boolean,
     canUndo: Boolean,
     canRedo: Boolean,
     snackbar: SnackbarHostState,
     fileOf: (ScanPage) -> File,
+    rawFileOf: (ScanPage) -> File?,
     onBack: () -> Unit,
     onRename: () -> Unit,
     onUndo: () -> Unit,
     onRedo: () -> Unit,
     onQualityChange: (ExportQuality) -> Unit,
+    onPdfPageSizeChange: (PdfPageSize) -> Unit,
+    onTogglePdfMargin: () -> Unit,
     onAddPages: () -> Unit,
+    onImportMoreImages: () -> Unit,
+    onRetakePage: (String) -> Unit,
+    onUpdatePageCorners: (String, DocumentCornersNorm) -> Unit,
+    onApplyPageFilter: (String, DocumentFilter) -> Unit,
+    onApplyFilterToAll: (DocumentFilter) -> Unit,
+    onToggleCurvedDewarp: (String) -> Unit,
+    onAutoOrientPage: (String) -> Unit,
     onTrashDoc: () -> Unit,
     onRotate: (String) -> Unit,
     onDeletePage: (String) -> Unit,
@@ -698,6 +788,7 @@ private fun EditorScreen(
     onSendPdf: () -> Unit,
     onSendImages: () -> Unit
 ) {
+    val context = LocalContext.current
     val haptic = LocalHapticFeedback.current
     val scope = rememberCoroutineScope()
     val hasPages = doc.pages.isNotEmpty()
@@ -709,8 +800,17 @@ private fun EditorScreen(
 
     val currentIndex = pagerState.currentPage.coerceIn(0, (doc.pages.size - 1).coerceAtLeast(0))
     val currentPage = doc.pages.getOrNull(currentIndex)
+    val currentRawFile = remember(currentPage?.id, currentPage?.rawFileName) {
+        currentPage?.let { rawFileOf(it) }
+    }
+
+    var editingCropPage by remember { mutableStateOf<ScanPage?>(null) }
+    var isComparingRaw by remember { mutableStateOf(false) }
+    var zoom by remember(currentIndex) { mutableFloatStateOf(1f) }
+    var pan by remember(currentIndex) { mutableStateOf(Offset.Zero) }
 
     LaunchedEffect(currentIndex) {
+        isComparingRaw = false
         if (currentIndex in doc.pages.indices) {
             stripState.animateScrollToItem(currentIndex)
         }
@@ -763,9 +863,16 @@ private fun EditorScreen(
                     modifier = Modifier
                         .fillMaxWidth()
                         .navigationBarsPadding()
-                        .padding(horizontal = 16.dp, vertical = 10.dp)
+                        .padding(horizontal = 14.dp, vertical = 8.dp)
                 ) {
                     QualitySelectorRow(quality = quality, onQualityChange = onQualityChange)
+                    Spacer(Modifier.height(4.dp))
+                    PdfLayoutSelectorRow(
+                        pageSize = pdfPageSize,
+                        addMargin = pdfAddMargin,
+                        onPageSizeChange = onPdfPageSizeChange,
+                        onToggleMargin = onTogglePdfMargin
+                    )
                     Spacer(Modifier.height(8.dp))
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -774,7 +881,7 @@ private fun EditorScreen(
                         Button(
                             onClick = onSendPdf,
                             enabled = hasPages,
-                            modifier = Modifier.weight(1.2f).height(54.dp),
+                            modifier = Modifier.weight(1.2f).height(52.dp),
                             shape = RoundedCornerShape(16.dp)
                         ) {
                             Icon(painter = painterResource(R.drawable.ic_pdf), contentDescription = null, modifier = Modifier.size(20.dp))
@@ -784,7 +891,7 @@ private fun EditorScreen(
                         FilledTonalButton(
                             onClick = onSendImages,
                             enabled = hasPages,
-                            modifier = Modifier.weight(1f).height(54.dp),
+                            modifier = Modifier.weight(1f).height(52.dp),
                             shape = RoundedCornerShape(16.dp)
                         ) {
                             Icon(painter = painterResource(R.drawable.ic_image), contentDescription = null, modifier = Modifier.size(20.dp))
@@ -801,10 +908,17 @@ private fun EditorScreen(
 
             if (!hasPages) {
                 Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                    FilledTonalButton(onClick = onAddPages) {
-                        Icon(painter = painterResource(R.drawable.ic_add_photo), contentDescription = null, modifier = Modifier.size(20.dp))
-                        Spacer(Modifier.width(8.dp))
-                        Text("Quét thêm trang")
+                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        FilledTonalButton(onClick = onAddPages) {
+                            Icon(painter = painterResource(R.drawable.ic_add_photo), contentDescription = null, modifier = Modifier.size(20.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("Quét thêm")
+                        }
+                        OutlinedButton(onClick = onImportMoreImages) {
+                            Icon(painter = painterResource(R.drawable.ic_image), contentDescription = null, modifier = Modifier.size(20.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("Nhập ảnh")
+                        }
                     }
                 }
             } else {
@@ -812,74 +926,269 @@ private fun EditorScreen(
                     modifier = Modifier
                         .weight(1f)
                         .fillMaxWidth()
-                        .padding(horizontal = 12.dp, vertical = 6.dp)
+                        .padding(horizontal = 12.dp, vertical = 4.dp)
                         .clip(RoundedCornerShape(18.dp))
                         .background(MaterialTheme.colorScheme.surfaceVariant)
                 ) {
                     val fitRotated = minOf(maxWidth, maxHeight) / maxOf(maxWidth, maxHeight)
                     HorizontalPager(
                         state = pagerState,
+                        userScrollEnabled = zoom <= 1.02f,
                         key = { idx -> doc.pages.getOrNull(idx)?.id ?: idx },
                         modifier = Modifier.fillMaxSize()
                     ) { pageIdx ->
                         val page = doc.pages.getOrNull(pageIdx) ?: return@HorizontalPager
+                        val pageRaw = rawFileOf(page)
+                        val showRaw = isComparingRaw && pageIdx == currentIndex && pageRaw != null
+                        val displayFile = if (showRaw) pageRaw!! else fileOf(page)
+                        val cacheKey = "${page.id}_${page.revision}_${if (showRaw) "raw" else "out"}"
+                        val imageRequest = remember(displayFile.absolutePath, cacheKey) {
+                            ImageRequest.Builder(context)
+                                .data(displayFile)
+                                .memoryCacheKey(cacheKey)
+                                .diskCacheKey(cacheKey)
+                                .build()
+                        }
+
                         AsyncImage(
-                            model = fileOf(page),
+                            model = imageRequest,
                             contentDescription = "Trang ${pageIdx + 1}",
                             contentScale = ContentScale.Fit,
                             modifier = Modifier
                                 .fillMaxSize()
                                 .padding(8.dp)
+                                .pointerInput(page.id) {
+                                    detectTapGestures(
+                                        onDoubleTap = {
+                                            if (zoom > 1.05f) {
+                                                zoom = 1f
+                                                pan = Offset.Zero
+                                            } else {
+                                                zoom = 2.4f
+                                            }
+                                        }
+                                    )
+                                }
+                                .pointerInput(page.id) {
+                                    awaitEachGesture {
+                                        awaitFirstDown(requireUnconsumed = false)
+                                        do {
+                                            val event = awaitPointerEvent()
+                                            val pressedCount = event.changes.count { it.pressed }
+                                            if (pressedCount >= 2 || zoom > 1.02f) {
+                                                val zoomChange = event.calculateZoom()
+                                                val panChange = event.calculatePan()
+                                                val newZoom = (zoom * zoomChange).coerceIn(1f, 4f)
+                                                if (newZoom <= 1.02f) {
+                                                    zoom = 1f
+                                                    pan = Offset.Zero
+                                                } else {
+                                                    zoom = newZoom
+                                                    val maxX = size.width * (zoom - 1f) / 2f
+                                                    val maxY = size.height * (zoom - 1f) / 2f
+                                                    pan = Offset(
+                                                        x = (pan.x + panChange.x).coerceIn(-maxX, maxX),
+                                                        y = (pan.y + panChange.y).coerceIn(-maxY, maxY)
+                                                    )
+                                                }
+                                                event.changes.forEach { it.consume() }
+                                            }
+                                        } while (event.changes.any { it.pressed })
+                                    }
+                                }
                                 .graphicsLayer {
                                     rotationZ = page.rotation.toFloat()
-                                    val s = if (page.rotation % 180 != 0) fitRotated else 1f
-                                    scaleX = s
-                                    scaleY = s
+                                    val baseScale = if (page.rotation % 180 != 0) fitRotated else 1f
+                                    scaleX = baseScale * zoom
+                                    scaleY = baseScale * zoom
+                                    translationX = pan.x
+                                    translationY = pan.y
                                 }
                         )
                     }
 
+                    // Huy hiệu số trang & mức zoom
                     Surface(
                         shape = CircleShape,
                         color = Color.Black.copy(alpha = 0.6f),
-                        modifier = Modifier.align(Alignment.TopCenter).padding(top = 10.dp)
+                        modifier = Modifier.align(Alignment.TopCenter).padding(top = 8.dp)
                     ) {
+                        val badgeLabel = when {
+                            isComparingRaw -> "Ảnh gốc chưa xử lý"
+                            zoom > 1.05f -> "Trang ${currentIndex + 1}/${doc.pages.size} · ${String.format(Locale.US, "%.1fx", zoom)}"
+                            else -> "Trang ${currentIndex + 1} / ${doc.pages.size}"
+                        }
                         Text(
-                            "Trang ${currentIndex + 1} / ${doc.pages.size}",
+                            badgeLabel,
                             color = Color.White,
                             style = MaterialTheme.typography.labelMedium,
                             modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp)
                         )
                     }
+
+                    // U6: Nút nhấn giữ So sánh ảnh gốc ↔ ảnh sau xử lý
+                    if (currentRawFile != null) {
+                        Surface(
+                            shape = CircleShape,
+                            color = if (isComparingRaw) MaterialTheme.colorScheme.primary else Color.Black.copy(alpha = 0.62f),
+                            modifier = Modifier
+                                .align(Alignment.BottomEnd)
+                                .padding(10.dp)
+                                .pointerInput(currentPage?.id) {
+                                    awaitEachGesture {
+                                        awaitFirstDown(requireUnconsumed = false)
+                                        isComparingRaw = true
+                                        waitForUpOrCancellation()
+                                        isComparingRaw = false
+                                    }
+                                }
+                        ) {
+                            Text(
+                                text = if (isComparingRaw) "Đang xem gốc" else "Giữ so sánh",
+                                color = Color.White,
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.Medium,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                            )
+                        }
+                    }
                 }
 
-                if (currentPage != null) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 16.dp, vertical = 2.dp),
-                        horizontalArrangement = Arrangement.SpaceEvenly,
+                // U3 + U6: Dải chọn bộ lọc không phá hủy + "Áp tất cả"
+                if (currentPage != null && currentRawFile != null) {
+                    LazyRow(
+                        modifier = Modifier.fillMaxWidth(),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 2.dp),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        TextButton(onClick = { onRotate(currentPage.id) }) {
-                            Icon(painter = painterResource(R.drawable.ic_rotate_right), contentDescription = null, modifier = Modifier.size(18.dp))
-                            Spacer(Modifier.width(6.dp))
-                            Text("Xoay 90°")
-                        }
-                        TextButton(onClick = onAddPages) {
-                            Icon(painter = painterResource(R.drawable.ic_add_photo), contentDescription = null, modifier = Modifier.size(18.dp))
-                            Spacer(Modifier.width(6.dp))
-                            Text("Thêm trang")
-                        }
-                        TextButton(onClick = { onDeletePage(currentPage.id) }) {
-                            Icon(
-                                painter = painterResource(R.drawable.ic_delete),
-                                contentDescription = null,
-                                tint = MaterialTheme.colorScheme.error,
-                                modifier = Modifier.size(18.dp)
+                        items(DocumentFilter.entries) { filter ->
+                            FilterChip(
+                                selected = currentPage.filter == filter,
+                                onClick = { onApplyPageFilter(currentPage.id, filter) },
+                                label = { Text(filter.label, style = MaterialTheme.typography.labelSmall) },
+                                modifier = Modifier.height(30.dp)
                             )
-                            Spacer(Modifier.width(6.dp))
-                            Text("Xóa trang", color = MaterialTheme.colorScheme.error)
+                        }
+                        if (doc.pages.size > 1) {
+                            item {
+                                TextButton(
+                                    onClick = { onApplyFilterToAll(currentPage.filter) },
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                                    modifier = Modifier.height(30.dp)
+                                ) {
+                                    Text("Áp tất cả", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // U3 + U6 + U8: Thanh công cụ cuộn ngang thuận tiện 1 tay
+                if (currentPage != null) {
+                    LazyRow(
+                        modifier = Modifier.fillMaxWidth(),
+                        contentPadding = PaddingValues(horizontal = 10.dp),
+                        horizontalArrangement = Arrangement.spacedBy(2.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        if (currentRawFile != null) {
+                            item {
+                                TextButton(
+                                    onClick = { editingCropPage = currentPage },
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                                ) {
+                                    Icon(painter = painterResource(R.drawable.ic_crop), contentDescription = null, modifier = Modifier.size(17.dp))
+                                    Spacer(Modifier.width(4.dp))
+                                    Text("4 góc", style = MaterialTheme.typography.labelMedium)
+                                }
+                            }
+                            item {
+                                val dewarpOn = currentPage.dewarpCurved
+                                TextButton(
+                                    onClick = { onToggleCurvedDewarp(currentPage.id) },
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                                ) {
+                                    Icon(
+                                        painter = painterResource(R.drawable.ic_filter_magic),
+                                        contentDescription = null,
+                                        tint = if (dewarpOn) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.size(17.dp)
+                                    )
+                                    Spacer(Modifier.width(4.dp))
+                                    Text(
+                                        if (dewarpOn) "Phẳng cong ✓" else "Phẳng cong",
+                                        color = if (dewarpOn) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
+                                        fontWeight = if (dewarpOn) FontWeight.Bold else FontWeight.Normal,
+                                        style = MaterialTheme.typography.labelMedium
+                                    )
+                                }
+                            }
+                        }
+                        item {
+                            TextButton(
+                                onClick = { onRotate(currentPage.id) },
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                            ) {
+                                Icon(painter = painterResource(R.drawable.ic_rotate_right), contentDescription = null, modifier = Modifier.size(17.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text("Xoay 90°", style = MaterialTheme.typography.labelMedium)
+                            }
+                        }
+                        item {
+                            TextButton(
+                                onClick = { onAutoOrientPage(currentPage.id) },
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                            ) {
+                                Icon(painter = painterResource(R.drawable.ic_scanner), contentDescription = null, modifier = Modifier.size(17.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text("Tự xoay", style = MaterialTheme.typography.labelMedium)
+                            }
+                        }
+                        item {
+                            TextButton(
+                                onClick = { onRetakePage(currentPage.id) },
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                            ) {
+                                Icon(painter = painterResource(R.drawable.ic_camera), contentDescription = null, modifier = Modifier.size(17.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text("Chụp lại", style = MaterialTheme.typography.labelMedium)
+                            }
+                        }
+                        item {
+                            TextButton(
+                                onClick = onAddPages,
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                            ) {
+                                Icon(painter = painterResource(R.drawable.ic_add_photo), contentDescription = null, modifier = Modifier.size(17.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text("Quét thêm", style = MaterialTheme.typography.labelMedium)
+                            }
+                        }
+                        item {
+                            TextButton(
+                                onClick = onImportMoreImages,
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                            ) {
+                                Icon(painter = painterResource(R.drawable.ic_image), contentDescription = null, modifier = Modifier.size(17.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text("Nhập ảnh", style = MaterialTheme.typography.labelMedium)
+                            }
+                        }
+                        item {
+                            TextButton(
+                                onClick = { onDeletePage(currentPage.id) },
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                            ) {
+                                Icon(
+                                    painter = painterResource(R.drawable.ic_delete),
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.error,
+                                    modifier = Modifier.size(17.dp)
+                                )
+                                Spacer(Modifier.width(4.dp))
+                                Text("Xóa", color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.labelMedium)
+                            }
                         }
                     }
                 }
@@ -887,9 +1196,9 @@ private fun EditorScreen(
                 // Dải thumbnail ngang O(1) với itemsIndexed (chạm chuyển trang, giữ-kéo đổi thứ tự)
                 LazyRow(
                     state = stripState,
-                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 4.dp),
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    modifier = Modifier.fillMaxWidth().height(92.dp)
+                    modifier = Modifier.fillMaxWidth().height(84.dp)
                 ) {
                     itemsIndexed(doc.pages, key = { _, page -> page.id }) { idx, page ->
                         ReorderableItem(reorderStripState, key = page.id) { isDragging ->
@@ -916,6 +1225,7 @@ private fun EditorScreen(
                                 PageThumb(
                                     file = fileOf(page),
                                     rotation = page.rotation,
+                                    cacheKey = "${page.id}_${page.revision}",
                                     modifier = Modifier.fillMaxSize()
                                 )
                                 Surface(
@@ -937,10 +1247,39 @@ private fun EditorScreen(
             }
         }
     }
+
+    // U3: Hộp thoại chỉnh lại 4 góc không phá hủy ngay trong EditorScreen
+    editingCropPage?.let { targetPage ->
+        val rawFile = rawFileOf(targetPage)
+        if (rawFile != null) {
+            val cropPhoto = remember(targetPage.id, targetPage.revision) {
+                CapturedPhoto(
+                    id = targetPage.id,
+                    rawFile = rawFile,
+                    file = fileOf(targetPage),
+                    rotation = targetPage.rotation,
+                    filter = targetPage.filter,
+                    corners = targetPage.corners,
+                    dewarpCurved = targetPage.dewarpCurved,
+                    revision = targetPage.revision
+                )
+            }
+            ManualCropDialog(
+                photo = cropPhoto,
+                onDismiss = { editingCropPage = null },
+                onApply = { newCorners ->
+                    editingCropPage = null
+                    onUpdatePageCorners(targetPage.id, newCorners)
+                }
+            )
+        } else {
+            editingCropPage = null
+        }
+    }
 }
 
 // =====================================================================
-// BỘ CHỌN 3 MỨC DUNG LƯỢNG (cuộn ngang an toàn trên màn hình nhỏ 360dp)
+// BỘ CHỌN 3 MỨC DUNG LƯỢNG & KHỔ GIẤY PDF (U5)
 // =====================================================================
 @Composable
 private fun QualitySelectorRow(
@@ -966,6 +1305,46 @@ private fun QualitySelectorRow(
                 label = { Text("${option.label} (${option.hint})", style = MaterialTheme.typography.labelSmall) },
                 modifier = Modifier.height(30.dp)
             )
+        }
+    }
+}
+
+@Composable
+private fun PdfLayoutSelectorRow(
+    pageSize: PdfPageSize,
+    addMargin: Boolean,
+    onPageSizeChange: (PdfPageSize) -> Unit,
+    onToggleMargin: () -> Unit
+) {
+    LazyRow(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        item {
+            Text(
+                "Khổ PDF:",
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+        items(PdfPageSize.entries) { sizeOption ->
+            FilterChip(
+                selected = pageSize == sizeOption,
+                onClick = { onPageSizeChange(sizeOption) },
+                label = { Text(sizeOption.label, style = MaterialTheme.typography.labelSmall) },
+                modifier = Modifier.height(28.dp)
+            )
+        }
+        if (pageSize == PdfPageSize.A4) {
+            item {
+                FilterChip(
+                    selected = addMargin,
+                    onClick = onToggleMargin,
+                    label = { Text("Lề trắng", style = MaterialTheme.typography.labelSmall) },
+                    modifier = Modifier.height(28.dp)
+                )
+            }
         }
     }
 }
@@ -1034,7 +1413,13 @@ private fun BusyBar(busy: String?) {
 }
 
 @Composable
-private fun PageThumb(file: File?, rotation: Int, modifier: Modifier = Modifier) {
+private fun PageThumb(
+    file: File?,
+    rotation: Int,
+    modifier: Modifier = Modifier,
+    cacheKey: String? = null
+) {
+    val context = LocalContext.current
     Box(
         modifier = modifier
             .clip(RoundedCornerShape(8.dp))
@@ -1042,8 +1427,19 @@ private fun PageThumb(file: File?, rotation: Int, modifier: Modifier = Modifier)
         contentAlignment = Alignment.Center
     ) {
         if (file != null) {
+            val model: Any = if (cacheKey != null) {
+                remember(file.absolutePath, cacheKey) {
+                    ImageRequest.Builder(context)
+                        .data(file)
+                        .memoryCacheKey("thumb_$cacheKey")
+                        .diskCacheKey("thumb_$cacheKey")
+                        .build()
+                }
+            } else {
+                file
+            }
             AsyncImage(
-                model = file,
+                model = model,
                 contentDescription = null,
                 contentScale = ContentScale.Fit,
                 modifier = Modifier

@@ -7,6 +7,7 @@ import android.os.SystemClock
 import androidx.exifinterface.media.ExifInterface
 import com.scanvl.app.data.DocumentFilter
 import com.scanvl.app.data.ExportQuality
+import com.scanvl.app.nativecore.ScanVlNative
 import com.scanvl.app.util.PerfMetrics
 import java.io.File
 import java.io.FileOutputStream
@@ -19,27 +20,59 @@ data class ProcessPhotoResult(
     val wasCropped: Boolean,
     val confidence: Float,
     val aspectRatio3d: Float,
-    val elapsedMs: Long
+    val elapsedMs: Long,
+    val suggestedRotationDeg: Int = 0
 )
 
 /**
- * Facade điều phối toàn bộ pipeline hậu kỳ sau khi chụp ảnh:
+ * Facade điều phối toàn bộ pipeline hậu kỳ sau khi chụp / nhập ảnh (P0 + P1 + P2):
  * 1. Giải mã JPEG an toàn chống OOM (`inSampleSize` ≤ 2560px) + chuẩn hóa EXIF orientation.
- * 2. Cấp 1 ([DocumentBoundaryDetector]): phát hiện 4 cạnh/góc đa kênh + chấm điểm tin cậy; hoặc nhận 4 góc chỉnh tay.
- * 3. Cấp 2 ([PerspectiveRectifier]): tinh chỉnh biên sub-pixel trên ảnh 800px + lề bảo toàn 0.35%
- *    + khôi phục tỷ lệ 3D Zhang & He + Homography Warp.
- * 4. Hậu kỳ đầu ra ([DocumentEnhancer]): khử bóng đổ + cân bằng trắng theo 4 chế độ chuẩn.
+ * 2. Cấp 1 (U1 — Hybrid Neural DocAligner LCNet100 + Fallback Heuristic): phát hiện 4 góc tin cậy cao.
+ * 3. Cấp 2 (U2 + U7 + U8): tinh chỉnh biên sub-pixel + Adaptive Rim-Trim +
+ *    Zhang & He 3D Aspect + Homography NEON (hoặc làm phẳng trang cong lưới Coons 16×16).
+ * 4. Cache trung gian (`trimmedFile`) giúp chuyển qua lại 4 bộ lọc tức thì mà không phải warp lại.
+ * 5. Hậu kỳ đầu ra (U2 — Chroma-Protected Multi-Scale Deshadow & Enhance NEON).
+ * 6. Tùy chọn tự nhận diện hướng văn bản 0°/90°/180°/270° (U8).
  */
 object DocumentCropper {
 
     private const val REFINE_MAX_DIM = 800
 
     /**
-     * Phát hiện 4 góc trên một [Bitmap] bất kỳ (dùng cho nút "Tự động" trong màn hình Chỉnh 4 góc).
+     * Phát hiện 4 góc trên một [Bitmap] bất kỳ (ưu tiên Neural DocAligner -> tinh chỉnh sub-pixel).
      */
     fun detectCornersOnBitmap(bitmap: Bitmap): DocumentCornersNorm {
         val w = bitmap.width
         val h = bitmap.height
+
+        // U1: Ưu tiên mô hình Neural DocAligner trên lõi C++ NEON (nhận diện tốt giấy trắng/nền sáng & giữ trọn băng tiêu đề màu!)
+        if (ScanVlNative.isNeuralReady) {
+            val neural = ScanVlNative.detectNeuralFromBitmap(bitmap)
+            if (neural != null) {
+                if (neural.isDetected) {
+                    val ordered = DocumentBoundaryDetector.orderNormalizedQuad(
+                        neural.topLeft, neural.topRight, neural.bottomRight, neural.bottomLeft
+                    )
+                    if (ordered != null) {
+                        val coarse = DocumentCornersNorm(
+                            topLeft = ordered[0],
+                            topRight = ordered[1],
+                            bottomRight = ordered[2],
+                            bottomLeft = ordered[3],
+                            frameWidth = w,
+                            frameHeight = h,
+                            isDetected = true,
+                            confidence = neural.confidence
+                        )
+                        return refineOnBitmap(bitmap, coarse)
+                    }
+                } else if (neural.confidence < 0.22f) {
+                    return DocumentCornersNorm.notDetected(w, h)
+                }
+            }
+        }
+
+        // Fallback cổ điển (dùng cho JVM hoặc khi model chưa kịp nạp xong)
         val ws = DetectionWorkspace(maxDim = 220)
         val scale = ws.maxDim.toFloat() / max(w, h)
         val sw = (w * scale).roundToInt().coerceIn(32, ws.maxDim)
@@ -115,10 +148,9 @@ object DocumentCropper {
 
     /**
      * Xử lý KHÔNG PHÁ HỦY (Non-Destructive) từ [rawFile] ra [outFile]:
-     * - Nếu [manualCorners] != null: sử dụng chính xác 4 góc người dùng đã chỉnh tay (nếu fullFrame -> bỏ cắt).
-     * - Ngược lại nếu [autoCrop] = true: chạy Cấp 1 trên ảnh chụp (hoặc tinh chỉnh từ [lockedLiveCorners])
-     *   -> chỉ cắt khi đạt độ tin cậy cao (`isDetected == true`), nếu không chắc chắn -> giữ toàn khung!
-     * - Chạy Cấp 2 (Zhang & He 3D Aspect Ratio + Homography) -> Chạy DocumentEnhancer 4 chế độ.
+     * - Hỗ trợ cache tầng trung gian [trimmedFile] khi chỉ đổi bộ lọc (không phải warp lại!).
+     * - Hỗ trợ [dewarpCurved] = true để làm phẳng trang sách cong bằng lưới Coons 16×16.
+     * - Hỗ trợ [detectOrientation] = true để tự đề xuất xoay 0°/90°/180°/270° theo chiều chữ.
      */
     fun renderFromRaw(
         rawFile: File,
@@ -127,16 +159,48 @@ object DocumentCropper {
         filter: DocumentFilter,
         manualCorners: DocumentCornersNorm? = null,
         lockedLiveCorners: DocumentCornersNorm? = null,
+        dewarpCurved: Boolean = false,
+        trimmedFile: File? = null,
+        reuseTrimmedIfValid: Boolean = false,
+        detectOrientation: Boolean = false,
         jpegQuality: Int = 88
     ): ProcessPhotoResult? {
         val startMs = SystemClock.elapsedRealtime()
         if (!rawFile.exists()) return null
 
+        // Fast-path đổi bộ lọc: nếu đã có ảnh trung gian `_trimmed` hợp lệ -> chỉ chạy enhancer (< 80ms)!
+        if (reuseTrimmedIfValid && trimmedFile != null && trimmedFile.exists()) {
+            val (trimmedBmp, _) = decodeBoundedBitmap(trimmedFile, ExportQuality.HIGH.maxEdgePx)
+            if (trimmedBmp != null) {
+                try {
+                    val aspect = trimmedBmp.width.toFloat() / trimmedBmp.height.coerceAtLeast(1).toFloat()
+                    val enhanced = if (filter != DocumentFilter.ORIGINAL) {
+                        DocumentEnhancer.enhanceBitmap(trimmedBmp, filter)
+                    } else {
+                        trimmedBmp
+                    }
+                    val saved = saveBitmapAtomic(enhanced, outFile, jpegQuality)
+                    if (enhanced !== trimmedBmp) enhanced.recycle()
+                    val elapsed = SystemClock.elapsedRealtime() - startMs
+                    PerfMetrics.logProcessPhoto(elapsed, cropped = manualCorners != null && !manualCorners.isFullFrame(), filterName = filter.name, confidence = 1f, aspect3d = aspect)
+                    return ProcessPhotoResult(
+                        outputFile = if (saved) outFile else rawFile,
+                        resolvedCorners = manualCorners?.takeUnless { it.isFullFrame() },
+                        wasCropped = manualCorners != null && !manualCorners.isFullFrame(),
+                        confidence = 1f,
+                        aspectRatio3d = aspect,
+                        elapsedMs = elapsed
+                    )
+                } finally {
+                    trimmedBmp.recycle()
+                }
+            }
+        }
+
         val (source, normalizedRaw) = decodeBoundedBitmap(rawFile, ExportQuality.HIGH.maxEdgePx)
         if (source == null) return null
 
         try {
-            // Chuẩn hóa bản gốc 1 lần duy nhất (EXIF + ≤ 2560px) để các lần chỉnh tay/đổi lọc sau siêu nhanh
             if (normalizedRaw) {
                 saveBitmapAtomic(source, rawFile, ExportQuality.HIGH.jpegQuality)
             }
@@ -162,12 +226,10 @@ object DocumentCropper {
                     resolvedCorners = detected
                     confidence = detected.confidence
                 } else if (lockedLiveCorners != null && lockedLiveCorners.isDetected && lockedLiveCorners.confidence >= 0.56f) {
-                    // Dự phòng bằng khung đã khóa ổn định trên live camera kèm tinh chỉnh sub-pixel
                     val refinedLive = refineOnBitmap(source, lockedLiveCorners)
                     resolvedCorners = refinedLive
                     confidence = lockedLiveCorners.confidence
                 } else {
-                    // Không chắc chắn -> KHÔNG tự cắt sai tài liệu!
                     resolvedCorners = null
                     confidence = detected.confidence
                 }
@@ -178,11 +240,14 @@ object DocumentCropper {
 
             val wasCropped = resolvedCorners != null && !resolvedCorners.isFullFrame()
 
-            // Nếu không cắt và chọn ảnh Gốc -> dùng thẳng rawFile, 0 chi phí ghi lại
             if (!wasCropped && filter == DocumentFilter.ORIGINAL) {
+                trimmedFile?.takeIf { it.exists() }?.delete()
                 if (outFile.absolutePath != rawFile.absolutePath && outFile.exists()) {
                     outFile.delete()
                 }
+                val suggestedRot = if (detectOrientation) {
+                    DocumentOrientationDetector.detectBitmap(source).takeIf { it.confidence >= 0.55f }?.suggestedRotationDeg ?: 0
+                } else 0
                 val elapsed = SystemClock.elapsedRealtime() - startMs
                 val rawAspect = source.width.toFloat() / source.height.coerceAtLeast(1).toFloat()
                 PerfMetrics.logProcessPhoto(elapsed, cropped = false, filterName = filter.name, confidence = confidence, aspect3d = rawAspect)
@@ -192,18 +257,33 @@ object DocumentCropper {
                     wasCropped = false,
                     confidence = confidence,
                     aspectRatio3d = rawAspect,
-                    elapsedMs = elapsed
+                    elapsedMs = elapsed,
+                    suggestedRotationDeg = suggestedRot
                 )
             }
 
-            // Cấp 2: Làm phẳng phối cảnh 3D chuẩn tỷ lệ (Zhang & He)
+            // Cấp 2: Làm phẳng phối cảnh 3D (hoặc làm phẳng trang cong lưới Coons 16×16 khi bật dewarpCurved)
             val (warped, aspect3d) = if (wasCropped) {
-                PerspectiveRectifier.warpBitmap(source, resolvedCorners!!, ExportQuality.HIGH.maxEdgePx)
+                if (dewarpCurved) {
+                    CurvedPageDewarper.dewarpBitmap(source, resolvedCorners!!, ExportQuality.HIGH.maxEdgePx)
+                } else {
+                    PerspectiveRectifier.warpBitmap(source, resolvedCorners!!, ExportQuality.HIGH.maxEdgePx)
+                }
             } else {
                 source to (source.width.toFloat() / source.height.coerceAtLeast(1).toFloat())
             }
 
-            // Nâng cao chất lượng đầu ra (4 chế độ: Original / Document / Grayscale / B&W)
+            // Lưu tầng trung gian `_trimmed` để các lần chuyển bộ lọc sau chạy < 80ms không cần warp lại
+            if (trimmedFile != null) {
+                saveBitmapAtomic(warped, trimmedFile, 90)
+            }
+
+            // Nhận diện hướng văn bản trên ảnh đã nắn phẳng (nếu được yêu cầu)
+            val suggestedRot = if (detectOrientation) {
+                DocumentOrientationDetector.detectBitmap(warped).takeIf { it.confidence >= 0.55f }?.suggestedRotationDeg ?: 0
+            } else 0
+
+            // Nâng cao chất lượng đầu ra (Chroma-Protected Multi-Scale Deshadow + Enhance NEON)
             val enhanced = if (filter != DocumentFilter.ORIGINAL) {
                 DocumentEnhancer.enhanceBitmap(warped, filter)
             } else {
@@ -222,10 +302,25 @@ object DocumentCropper {
                 wasCropped = wasCropped,
                 confidence = confidence,
                 aspectRatio3d = aspect3d,
-                elapsedMs = elapsed
+                elapsedMs = elapsed,
+                suggestedRotationDeg = suggestedRot
             )
         } finally {
             source.recycle()
+        }
+    }
+
+    /**
+     * Tạo nhanh bộ ảnh xem trước cho 4 bộ lọc từ ảnh đã cắt ([trimmedFile] nếu có, hoặc [rawFile]).
+     */
+    fun generateFilterThumbnails(trimmedFile: File?, rawFile: File): Map<DocumentFilter, Bitmap> {
+        val target = trimmedFile?.takeIf { it.exists() } ?: rawFile
+        val (bmp, _) = decodeBoundedBitmap(target, maxEdge = 220)
+        if (bmp == null) return emptyMap()
+        return try {
+            DocumentEnhancer.generateFilterThumbnails(bmp, maxEdge = 160)
+        } finally {
+            bmp.recycle()
         }
     }
 
@@ -245,12 +340,13 @@ object DocumentCropper {
             w = rw,
             h = rh,
             coarse = coarse,
-            safetyExpandRatio = 0.0035f
+            safetyExpandRatio = 0.0025f
         ).copy(frameWidth = w, frameHeight = h)
     }
 
     private fun saveBitmapAtomic(bitmap: Bitmap, dest: File, jpegQuality: Int): Boolean {
         return try {
+            dest.parentFile?.mkdirs()
             val tmp = File(dest.parentFile, dest.name + ".tmp")
             FileOutputStream(tmp).buffered(64 * 1024).use {
                 bitmap.compress(Bitmap.CompressFormat.JPEG, jpegQuality, it)

@@ -1,5 +1,6 @@
 package com.scanvl.app.camera
 
+import com.scanvl.app.nativecore.ScanVlNative
 import java.nio.ByteBuffer
 import java.util.Arrays
 import kotlin.math.PI
@@ -190,6 +191,42 @@ object DocumentBoundaryDetector {
         val rotW = if (rot == 90 || rot == 270) height else width
         val rotH = if (rot == 90 || rot == 270) width else height
 
+        // U4: Đo độ mờ sắc nét trên vùng trung tâm độ phân giải gốc (480–640px) thay vì thu nhỏ 180px
+        val hiResBlur = ScanVlNative.computeBlurScoreYuv(yBuffer, width, height, yRowStride, yPixelStride)
+            ?: computeBlurScoreYuvNative(yBuffer, width, height, yRowStride, yPixelStride)
+
+        // U1: Ưu tiên mô hình Neural DocAligner (LCNet100 + BiFPN, Apache-2.0) chạy trên lõi C++ NEON
+        if (ScanVlNative.isNeuralReady) {
+            val neural = ScanVlNative.detectNeuralFromYuv(
+                yBuffer, uBuffer, vBuffer,
+                width, height, yRowStride, yPixelStride, uvRowStride, uvPixelStride, rot
+            )
+            if (neural != null) {
+                if (neural.isDetected) {
+                    val ordered = orderNormalizedQuad(neural.topLeft, neural.topRight, neural.bottomRight, neural.bottomLeft)
+                    if (ordered != null) {
+                        val guide = evaluateGuidance(ordered[0], ordered[1], ordered[2], ordered[3], neural.confidence, hiResBlur)
+                        return DocumentCornersNorm(
+                            topLeft = ordered[0],
+                            topRight = ordered[1],
+                            bottomRight = ordered[2],
+                            bottomLeft = ordered[3],
+                            frameWidth = rotW,
+                            frameHeight = rotH,
+                            isDetected = true,
+                            confidence = neural.confidence,
+                            blurScore = hiResBlur,
+                            guidance = guide
+                        )
+                    }
+                } else if (neural.confidence < 0.22f) {
+                    // Mạng neural khẳng định chắc chắn không có tài liệu (tránh nhận nhầm kệ sách/bàn trống)
+                    val guide = if (hiResBlur < BLUR_THRESHOLD) ScanGuidance.BLURRY else ScanGuidance.SEARCHING
+                    return DocumentCornersNorm.notDetected(rotW, rotH, hiResBlur, guide)
+                }
+            }
+        }
+
         val maxDim = workspace.maxDim
         val scale = maxDim.toFloat() / max(rotW, rotH)
         val sw = (rotW * scale).roundToInt().coerceIn(32, maxDim)
@@ -243,7 +280,80 @@ object DocumentBoundaryDetector {
             }
         }
 
-        return detectFromYuvGrid(yArr, uArr, vArr, sw, sh, rotW, rotH, workspace)
+        val fallback = detectFromYuvGrid(yArr, uArr, vArr, sw, sh, rotW, rotH, workspace)
+        return fallback.copy(
+            blurScore = hiResBlur,
+            guidance = if (fallback.isDetected) {
+                evaluateGuidance(fallback.topLeft, fallback.topRight, fallback.bottomRight, fallback.bottomLeft, fallback.confidence, hiResBlur)
+            } else if (hiResBlur < BLUR_THRESHOLD) {
+                ScanGuidance.BLURRY
+            } else {
+                fallback.guidance
+            }
+        )
+    }
+
+    /**
+     * Sắp xếp & kiểm tra tính lồi cho 4 đỉnh tọa độ chuẩn hóa [0..1] (dùng cho kết quả Neural DocAligner).
+     */
+    fun orderNormalizedQuad(p1: NormPoint, p2: NormPoint, p3: NormPoint, p4: NormPoint): Array<NormPoint>? {
+        val ordered = orderQuadPoints(
+            NormPoint(p1.x * 1000f, p1.y * 1000f),
+            NormPoint(p2.x * 1000f, p2.y * 1000f),
+            NormPoint(p3.x * 1000f, p3.y * 1000f),
+            NormPoint(p4.x * 1000f, p4.y * 1000f),
+            1001, 1001
+        ) ?: return null
+        if (!isPlausibleQuad(ordered, minEdge = 110f)) return null
+        return arrayOf(
+            NormPoint((ordered.tl.x / 1000f).coerceIn(0f, 1f), (ordered.tl.y / 1000f).coerceIn(0f, 1f)),
+            NormPoint((ordered.tr.x / 1000f).coerceIn(0f, 1f), (ordered.tr.y / 1000f).coerceIn(0f, 1f)),
+            NormPoint((ordered.br.x / 1000f).coerceIn(0f, 1f), (ordered.br.y / 1000f).coerceIn(0f, 1f)),
+            NormPoint((ordered.bl.x / 1000f).coerceIn(0f, 1f), (ordered.bl.y / 1000f).coerceIn(0f, 1f))
+        )
+    }
+
+    fun evaluateGuidanceFor(
+        tl: NormPoint,
+        tr: NormPoint,
+        br: NormPoint,
+        bl: NormPoint,
+        confidence: Float,
+        blurScore: Float
+    ): ScanGuidance = evaluateGuidance(tl, tr, br, bl, confidence, blurScore)
+
+    private fun computeBlurScoreYuvNative(
+        yBuffer: ByteBuffer, width: Int, height: Int, yRowStride: Int, yPixelStride: Int
+    ): Float {
+        if (width < 16 || height < 16) return 100f
+        val limit = yBuffer.limit()
+        val x0 = max(1, (width * 20) / 100)
+        val x1 = min(width - 2, (width * 80) / 100)
+        val y0 = max(1, (height * 20) / 100)
+        val y1 = min(height - 2, (height * 80) / 100)
+        var sum = 0.0
+        var sumSq = 0.0
+        var cnt = 0
+        for (py in y0..y1 step 3) {
+            val rUp = (py - 1) * yRowStride
+            val rMid = py * yRowStride
+            val rDn = (py + 1) * yRowStride
+            if (rDn + (x1 + 1) * yPixelStride >= limit) break
+            for (px in x0..x1 step 3) {
+                val xo = px * yPixelStride
+                val lap = 4 * (yBuffer.get(rMid + xo).toInt() and 0xFF) -
+                    (yBuffer.get(rMid + xo - yPixelStride).toInt() and 0xFF) -
+                    (yBuffer.get(rMid + xo + yPixelStride).toInt() and 0xFF) -
+                    (yBuffer.get(rUp + xo).toInt() and 0xFF) -
+                    (yBuffer.get(rDn + xo).toInt() and 0xFF)
+                sum += lap
+                sumSq += lap * lap
+                cnt++
+            }
+        }
+        if (cnt <= 1) return 100f
+        val mean = sum / cnt
+        return sqrt(max(0.0, sumSq / cnt - mean * mean)).toFloat()
     }
 
     /**
@@ -1629,6 +1739,12 @@ object DocumentBoundaryDetector {
         val hSym = min(eTop, eBottom) / max(eTop, eBottom).coerceAtLeast(1f)
         val vSym = min(eLeft, eRight) / max(eLeft, eRight).coerceAtLeast(1f)
         if (hSym < 0.25f || vSym < 0.25f) return false
+
+        // Chặn dải quá hẹp không phải tài liệu (ví dụ kệ sách/khung cửa aspect 0.22 trên live cam)
+        val avgW = (eTop + eBottom) * 0.5f
+        val avgH = (eLeft + eRight) * 0.5f
+        val aspectMin = min(avgW, avgH) / max(avgW, avgH).coerceAtLeast(1f)
+        if (aspectMin < 0.28f) return false
 
         val angles = quadAnglesDeg(q)
         return angles.all { it in 34f..146f }

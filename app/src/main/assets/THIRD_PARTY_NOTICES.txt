@@ -1,0 +1,7 @@
+Third-Party Open-Source Notices for ScanVL
+
+1. DocAligner (lcnet100_h_e_bifpn_256)
+   Source: https://github.com/DocsaidLab/DocAligner
+   License: Apache License, Version 2.0 (http://www.apache.org/licenses/LICENSE-2.0)
+   Asset: assets/docaligner_lcnet100.bin (quantized hybrid FP16/INT8 weights derived from
+          lcnet100_h_e_bifpn_256_fp32.onnx, release 1.1.1)

@@ -17,13 +17,30 @@ enum class ExportQuality(val label: String, val hint: String, val maxEdgePx: Int
 }
 
 /**
- * Một trang đã quét. Ảnh JPEG gốc KHÔNG bao giờ bị sửa:
- * xoay trang chỉ thay đổi [rotation] (0/90/180/270) -> thao tác tức thì, không tốn CPU.
+ * U5 — Khổ giấy xuất PDF chuẩn:
+ * - A4:        chuẩn A4 (595.28 × 841.89 pt), tự động xoay ngang/dọc theo ảnh, căn giữa đều khi in.
+ * - FIT_IMAGE: chiều rộng chuẩn A4, chiều cao co giãn theo đúng tỉ lệ ảnh (hợp hóa đơn dài).
+ */
+enum class PdfPageSize(val label: String) {
+    A4("Khổ A4"),
+    FIT_IMAGE("Vừa ảnh")
+}
+
+/**
+ * Một trang đã quét (U3 — Lưu trữ không phá hủy):
+ * - [fileName]: ảnh thành phẩm hiển thị & xuất PDF.
+ * - [rawFileName]: bản gốc đã chuẩn hóa EXIF (≤ 2560px) để chỉnh lại 4 góc / đổi bộ lọc / làm phẳng cong
+ *   ngay cả sau khi đã lưu tài liệu.
  */
 data class ScanPage(
     val id: String,
     val fileName: String,
-    val rotation: Int = 0
+    val rotation: Int = 0,
+    val rawFileName: String? = null,
+    val filter: DocumentFilter = DocumentFilter.DOCUMENT,
+    val corners: DocumentCornersNorm? = null,
+    val dewarpCurved: Boolean = false,
+    val revision: Int = 0
 )
 
 /**
@@ -49,28 +66,33 @@ enum class CameraScanTab {
 
 /**
  * Phiên mở Camera (giữ trong ViewModel để sống sót qua xoay màn hình / thay đổi cấu hình).
+ * - [targetDocId]: null = tạo tài liệu mới; != null = thêm trang vào tài liệu sẵn có.
+ * - [retakePageId]: != null = chụp đè thay thế đúng 1 trang trong [targetDocId].
  */
 data class CameraSession(
     val tab: CameraScanTab,
-    val targetDocId: String? = null
+    val targetDocId: String? = null,
+    val retakePageId: String? = null
 )
 
 /**
- * Ảnh được chụp trong phiên quét camera tùy biến.
+ * Ảnh được chụp hoặc nhập trong phiên quét.
  * - [rawFile]: ảnh gốc đã chuẩn hóa EXIF & giới hạn ≤ 2560px (không bao giờ bị bộ lọc ghi đè phá hủy).
+ * - [trimmedFile]: ảnh trung gian đã cắt phẳng nhưng chưa áp bộ lọc (đổi lọc < 80ms không cần warp lại).
  * - [file]: file hiển thị & xuất hiện tại sau khi làm phẳng 3D và tăng cường tài liệu.
  * - [corners]: 4 góc chuẩn hóa trên [rawFile] (null = giữ nguyên toàn khung chưa cắt).
- * - [confidence]: độ tin cậy nhận diện tự động (0f..1f), dùng để gợi ý chỉnh tay nếu thấp.
- * - [revision]: tăng lên mỗi khi xử lý lại để phá bộ nhớ đệm hình ảnh (Coil cache) ngay lập tức.
+ * - [dewarpCurved]: bật chế độ làm phẳng trang sách cong bằng lưới Coons 16×16.
  */
 data class CapturedPhoto(
     val id: String = UUID.randomUUID().toString(),
     val rawFile: File,
     val file: File = rawFile,
+    val trimmedFile: File? = null,
     val rotation: Int = 0,
     val filter: DocumentFilter = DocumentFilter.DOCUMENT,
     val corners: DocumentCornersNorm? = null,
     val isCropped: Boolean = false,
+    val dewarpCurved: Boolean = false,
     val confidence: Float = 0f,
     val manualAdjusted: Boolean = false,
     val revision: Int = 0,
@@ -80,9 +102,9 @@ data class CapturedPhoto(
 /**
  * 4 chế độ xử lý ảnh đầu ra chuẩn chuyên nghiệp:
  * - ORIGINAL:  giữ màu sắc ảnh gốc sau khi nắn phẳng phối cảnh.
- * - DOCUMENT:  khử bóng đổ, cân bằng trắng, làm rõ chữ, giữ màu tự nhiên con dấu/chữ ký.
+ * - DOCUMENT:  khử bóng đổ bảo vệ màu đặc, cân bằng trắng, làm rõ chữ, giữ màu tự nhiên con dấu/banner.
  * - GRAYSCALE: thang xám chuẩn Rec.709 rõ mượt, đã khử bóng nền.
- * - BW:        đen trắng văn bản tương phản cao (Soft Adaptive Threshold), không đen mảng khi có bóng.
+ * - BW:        đen trắng văn bản tương phản cao (hỗ trợ xuất PDF nén 1-bit CCITT Group 4 siêu nhẹ).
  */
 enum class DocumentFilter(val label: String) {
     ORIGINAL("Gốc"),

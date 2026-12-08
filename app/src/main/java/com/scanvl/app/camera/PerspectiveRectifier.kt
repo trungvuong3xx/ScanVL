@@ -4,6 +4,7 @@ import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Matrix
 import android.graphics.Paint
+import com.scanvl.app.nativecore.ScanVlNative
 import kotlin.math.abs
 import kotlin.math.hypot
 import kotlin.math.max
@@ -313,27 +314,94 @@ object PerspectiveRectifier {
             }
         }
 
-        // Nới lề bảo toàn nội dung siêu nhỏ ra ngoài tâm để không bao giờ xén chữ sát mép
+        // D3: Adaptive Edge-Color Rim-Trim — kiểm màu sát 4 mép:
+        // nếu mép ngoài dính nền bàn tối rõ rệt và sát bên trong là lề giấy trống sạch -> thu vào ~1.5px để sạch hoàn toàn viền bàn;
+        // nếu sát mép có chữ/vạch đánh dấu sát biên -> giữ nguyên lề bảo toàn an toàn!
+        val paperLuma = estimateInteriorPaperLuma(argb, w, h, outPts)
         val rcx = (outPts[0].x + outPts[1].x + outPts[2].x + outPts[3].x) * 0.25f
         val rcy = (outPts[0].y + outPts[1].y + outPts[2].y + outPts[3].y) * 0.25f
-        val expand = 1f + safetyExpandRatio * 2f
+
+        val edgeAdjustedLines = Array(4) { e ->
+            val a = outPts[e]
+            val b = outPts[(e + 1) % 4]
+            val dx = b.x - a.x
+            val dy = b.y - a.y
+            val len = hypot(dx, dy).coerceAtLeast(1f)
+            var nx = -dy / len
+            var ny = dx / len
+            if (nx * (rcx - (a.x + b.x) * 0.5f) + ny * (rcy - (a.y + b.y) * 0.5f) < 0f) {
+                nx = -nx; ny = -ny
+            }
+            var darkOuterHits = 0
+            var cleanInnerHits = 0
+            var totalChecks = 0
+            for (s in 3..18) {
+                val t = s / 21f
+                val sx = a.x + dx * t
+                val sy = a.y + dy * t
+                val lOut = sampleLuma(argb, w, h, sx - nx * 2.5f, sy - ny * 2.5f)
+                val lEdge = sampleLuma(argb, w, h, sx + nx * 0.5f, sy + ny * 0.5f)
+                val lIn = sampleLuma(argb, w, h, sx + nx * 4.5f, sy + ny * 4.5f)
+                val lIn2 = sampleLuma(argb, w, h, sx + nx * 8.5f, sy + ny * 8.5f)
+                if (lOut >= 0f && lEdge >= 0f && lIn >= 0f && lIn2 >= 0f) {
+                    totalChecks++
+                    // So sánh cục bộ lIn vs lOut (hoạt động chính xác kể cả khi mép giấy nằm trong vùng bóng đổ nặng!)
+                    if ((lIn - lOut > 34f || paperLuma - lOut > 42f) && (lIn - lEdge > 10f || paperLuma - lEdge > 18f)) {
+                        darkOuterHits++
+                    }
+                    if (lIn > 75f && abs(lIn - lIn2) < 28f) cleanInnerHits++
+                }
+            }
+            // Nếu viền ngoài tối hơn giấy mạnh và 4..8px bên trong là lề giấy trống sạch -> thu nhẹ ~2-3px vào trong; ngược lại giữ lề an toàn
+            val shiftPx = if (totalChecks >= 8 && darkOuterHits >= totalChecks * 0.62f && cleanInnerHits >= totalChecks * 0.72f) {
+                max(1.8f, min(w, h) * 0.0024f)
+            } else {
+                -min(w, h) * safetyExpandRatio
+            }
+            val rho = (nx * a.x + ny * a.y + shiftPx).toDouble()
+            doubleArrayOf(nx.toDouble(), ny.toDouble(), rho)
+        }
+
+        val finalPts = arrayOf(
+            intersectLine(edgeAdjustedLines[3], edgeAdjustedLines[0]) ?: outPts[0],
+            intersectLine(edgeAdjustedLines[0], edgeAdjustedLines[1]) ?: outPts[1],
+            intersectLine(edgeAdjustedLines[1], edgeAdjustedLines[2]) ?: outPts[2],
+            intersectLine(edgeAdjustedLines[2], edgeAdjustedLines[3]) ?: outPts[3]
+        )
+
         val invW = 1f / (w - 1).toFloat()
         val invH = 1f / (h - 1).toFloat()
 
-        fun expandedNorm(p: NormPoint): NormPoint {
-            val ex = (rcx + (p.x - rcx) * expand).coerceIn(0f, (w - 1).toFloat())
-            val ey = (rcy + (p.y - rcy) * expand).coerceIn(0f, (h - 1).toFloat())
-            return NormPoint(ex * invW, ey * invH)
-        }
+        fun toNorm(p: NormPoint): NormPoint = NormPoint(
+            p.x.coerceIn(0f, (w - 1).toFloat()) * invW,
+            p.y.coerceIn(0f, (h - 1).toFloat()) * invH
+        )
 
         return coarse.copy(
-            topLeft = expandedNorm(outPts[0]),
-            topRight = expandedNorm(outPts[1]),
-            bottomRight = expandedNorm(outPts[2]),
-            bottomLeft = expandedNorm(outPts[3]),
+            topLeft = toNorm(finalPts[0]),
+            topRight = toNorm(finalPts[1]),
+            bottomRight = toNorm(finalPts[2]),
+            bottomLeft = toNorm(finalPts[3]),
             frameWidth = w,
             frameHeight = h
         )
+    }
+
+    private fun estimateInteriorPaperLuma(argb: IntArray, w: Int, h: Int, pts: Array<NormPoint>): Float {
+        val samples = ArrayList<Float>(25)
+        for (iy in 1..5) {
+            val v = iy / 6f
+            for (ix in 1..5) {
+                val u = ix / 6f
+                val px = (1 - u) * (1 - v) * pts[0].x + u * (1 - v) * pts[1].x + u * v * pts[2].x + (1 - u) * v * pts[3].x
+                val py = (1 - u) * (1 - v) * pts[0].y + u * (1 - v) * pts[1].y + u * v * pts[2].y + (1 - u) * v * pts[3].y
+                val l = sampleLuma(argb, w, h, px, py)
+                if (l >= 0f) samples.add(l)
+            }
+        }
+        if (samples.isEmpty()) return 220f
+        samples.sort()
+        return samples[(samples.size * 75) / 100]
     }
 
     /**
@@ -353,6 +421,18 @@ object PerspectiveRectifier {
 
         val outSize = computeOutputSize(tl, tr, br, bl, w, h, maxOutputEdge)
 
+        // U7: Ưu tiên lõi C++ NDK đa luồng trực tiếp qua AndroidBitmap_lockPixels (nhanh & sắc nét)
+        val result = Bitmap.createBitmap(outSize.width, outSize.height, Bitmap.Config.ARGB_8888)
+        val invH = solveHomography(
+            dstX = doubleArrayOf(0.0, (outSize.width - 1).toDouble(), (outSize.width - 1).toDouble(), 0.0),
+            dstY = doubleArrayOf(0.0, 0.0, (outSize.height - 1).toDouble(), (outSize.height - 1).toDouble()),
+            srcX = doubleArrayOf(tl.x.toDouble(), tr.x.toDouble(), br.x.toDouble(), bl.x.toDouble()),
+            srcY = doubleArrayOf(tl.y.toDouble(), tr.y.toDouble(), br.y.toDouble(), bl.y.toDouble())
+        )
+        if (invH != null && ScanVlNative.warpPerspectiveNative(source, result, invH)) {
+            return result to outSize.aspectRatio
+        }
+
         val srcPts = floatArrayOf(
             tl.x, tl.y,
             tr.x, tr.y,
@@ -369,7 +449,6 @@ object PerspectiveRectifier {
         val matrix = Matrix()
         matrix.setPolyToPoly(srcPts, 0, dstPts, 0, 4)
 
-        val result = Bitmap.createBitmap(outSize.width, outSize.height, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(result)
         val paint = Paint(Paint.FILTER_BITMAP_FLAG or Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG)
         canvas.drawBitmap(source, matrix, paint)

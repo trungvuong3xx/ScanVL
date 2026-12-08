@@ -624,4 +624,184 @@ class DocumentCropperTest {
         assertEquals(0.85f, last.bottomRight.y, 0.03f)
         assertTrue("Phải chạy < 15ms/frame trên JVM, thực tế %.2f ms".format(avgMs), avgMs < 15.0)
     }
+
+    // -------------------------------------------------------------------------
+    // 4 CA KIỂM THỬ MỚI CHO NÂNG CẤP U1, U2, U8 (P0 + P2)
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun case12_chromaProtectedDeshadow_noCyanBlowoutOnBlueBanner() {
+        val w = 700
+        val h = 960
+        // Tài liệu nền trắng + băng tiêu đề xanh đậm (R=26, G=72, B=165) + bóng đổ chéo nặng 45%
+        val argb = IntArray(w * h) { (0xFF shl 24) or (242 shl 16) or (242 shl 8) or 238 }
+        // Băng tiêu đề xanh đậm
+        val bannerBlue = (0xFF shl 24) or (26 shl 16) or (72 shl 8) or 165
+        drawRect(argb, w, h, 40, 50, w - 40, 170, bannerBlue)
+        // Chữ trắng trên băng xanh
+        drawRect(argb, w, h, 90, 95, w - 90, 118, (0xFF shl 24) or (248 shl 16) or (248 shl 8) or 248)
+        // Văn bản thân trang
+        val darkText = (0xFF shl 24) or (34 shl 16) or (36 shl 8) or 42
+        for (line in 0 until 18) {
+            val y = 220 + line * 36
+            drawRect(argb, w, h, 60, y, w - 70, y + 10, darkText)
+        }
+        // Áp bóng đổ chéo mạnh (nửa dưới tối đi 48%)
+        for (y in 0 until h) {
+            for (x in 0 until w) {
+                val d = (y - (h * 0.45 + (x - w * 0.5) * 0.25)) / 40.0
+                val shadow = if (d <= 0.0) 1.0 else if (d >= 1.0) 0.52 else 1.0 - 0.48 * (d * d * (3.0 - 2.0 * d))
+                val c = argb[y * w + x]
+                val r = (((c shr 16) and 0xFF) * shadow).roundToInt().coerceIn(0, 255)
+                val g = (((c shr 8) and 0xFF) * shadow * 0.96).roundToInt().coerceIn(0, 255)
+                val b = ((c and 0xFF) * shadow * 0.88).roundToInt().coerceIn(0, 255)
+                argb[y * w + x] = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+            }
+        }
+
+        DocumentEnhancer.enhanceArgbInPlace(argb, w, h, DocumentFilter.DOCUMENT)
+
+        // 1. Kiểm tra băng xanh KHÔNG bị nổ màu cyan (R không tăng vọt, B > G > R, và G < 135)
+        var sumR = 0L; var sumG = 0L; var sumB = 0L; var cntB = 0
+        for (y in 60..85) {
+            for (x in 80 until w - 80 step 4) {
+                val c = argb[y * w + x]
+                sumR += (c shr 16) and 0xFF
+                sumG += (c shr 8) and 0xFF
+                sumB += c and 0xFF
+                cntB++
+            }
+        }
+        val mR = sumR.toFloat() / cntB
+        val mG = sumG.toFloat() / cntB
+        val mB = sumB.toFloat() / cntB
+        println(String.format("[12_chroma_banner] Blue banner RGB=(%.1f, %.1f, %.1f)", mR, mG, mB))
+        assertTrue("Băng xanh phải giữ kênh xanh dương vượt trội (B > G + 40), thực tế B=$mB G=$mG", mB > mG + 40f)
+        assertTrue("Băng xanh không được bệt sáng cyan (R < 95, G < 145), thực tế R=$mR G=$mG", mR < 95f && mG < 145f)
+
+        // 2. Kiểm tra nền giấy dưới bóng đổ đã được khử sạch (> 225)
+        var bgSum = 0L; var bgCnt = 0
+        for (y in 880..920) {
+            for (x in 100 until w - 100 step 4) {
+                val c = argb[y * w + x]
+                bgSum += ((c shr 16) and 0xFF) + ((c shr 8) and 0xFF) + (c and 0xFF)
+                bgCnt += 3
+            }
+        }
+        val bgMean = bgSum.toFloat() / bgCnt
+        println(String.format("[12_chroma_banner] Shadowed paper bg mean=%.1f", bgMean))
+        assertTrue("Nền giấy từng dính bóng đổ phải sáng trắng đều (> 225), thực tế $bgMean", bgMean > 225f)
+    }
+
+    @Test
+    fun case13_curvedBookPage_coonsMeshDewarpStraightens() {
+        val w = 720
+        val h = 960
+        // Mặt bàn gỗ tối + trang sách uốn cong parabol lên trên 48px ở chính giữa (bowRatio ~ 0.068)
+        val desk = (0xFF shl 24) or (44 shl 16) or (38 shl 8) or 34
+        val paper = (0xFF shl 24) or (242 shl 16) or (240 shl 8) or 234
+        val ink = (0xFF shl 24) or (28 shl 16) or (30 shl 8) or 34
+        val argb = IntArray(w * h) { desk }
+
+        val leftX = 110
+        val rightX = 610
+        val topCornerY = 170
+        val botCornerY = 850
+        val bowPx = 48f
+
+        for (x in leftX..rightX) {
+            val u = (x - leftX).toFloat() / (rightX - leftX).toFloat()
+            val arch = 4f * u * (1f - u) * bowPx // 0 ở 2 mép, đạt bowPx ở giữa
+            val yTop = (topCornerY - arch).roundToInt()
+            val yBot = (botCornerY - arch * 0.7f).roundToInt()
+            for (y in yTop..yBot) {
+                if (y in 0 until h) {
+                    // Vẽ 12 dòng chữ uốn cong đúng theo bề mặt trang sách
+                    val v = (y - yTop).toFloat() / (yBot - yTop).coerceAtLeast(1)
+                    val linePhase = (v * 14f) % 1f
+                    val isText = x in (leftX + 35)..(rightX - 35) && v in 0.12f..0.88f && linePhase < 0.22f
+                    argb[y * w + x] = if (isText) ink else paper
+                }
+            }
+        }
+
+        val corners = DocumentCornersNorm(
+            topLeft = NormPoint(leftX.toFloat() / (w - 1), topCornerY.toFloat() / (h - 1)),
+            topRight = NormPoint(rightX.toFloat() / (w - 1), topCornerY.toFloat() / (h - 1)),
+            bottomRight = NormPoint(rightX.toFloat() / (w - 1), botCornerY.toFloat() / (h - 1)),
+            bottomLeft = NormPoint(leftX.toFloat() / (w - 1), botCornerY.toFloat() / (h - 1)),
+            frameWidth = w,
+            frameHeight = h,
+            isDetected = true,
+            confidence = 0.99f
+        )
+
+        val mesh = CurvedPageDewarper.buildMeshFromArgb(argb, w, h, corners, w, h, maxOutputEdge = 900)
+        println(String.format("[13_curved_book] detected maxBowRatio=%.4f out=%dx%d", mesh.maxBowRatio, mesh.outWidth, mesh.outHeight))
+        assertTrue("Phải phát hiện độ cong thực (maxBowRatio > 0.03), thực tế ${mesh.maxBowRatio}", mesh.maxBowRatio > 0.03f)
+
+        val (dewarped, outW, outH) = CurvedPageDewarper.dewarpArgb(argb, w, h, corners, maxOutputEdge = 900)
+        // Kiểm tra tâm mép trên (y = 8, x = outW/2): phải nằm trọn trên giấy sáng (> 180), KHÔNG phải mặt bàn tối!
+        var topCenterLuma = 0L
+        var cnt = 0
+        for (x in outW / 3 until (outW * 2) / 3) {
+            val c = dewarped[12 * outW + x]
+            topCenterLuma += ((c shr 16) and 0xFF)
+            cnt++
+        }
+        val meanTop = topCenterLuma.toFloat() / cnt
+        println(String.format("[13_curved_book] dewarped top-center luma=%.1f", meanTop))
+        assertTrue("Mép trên sau làm phẳng cong phải sạch nền giấy (> 180), thực tế $meanTop", meanTop > 180f)
+    }
+
+    @Test
+    fun case14_documentOrientationDetector_detectsHorizontalAndRotated90() {
+        val w = 300
+        val h = 420
+        val paper = (0xFF shl 24) or (246 shl 16) or (246 shl 8) or 244
+        val ink = (0xFF shl 24) or (25 shl 16) or (25 shl 8) or 28
+
+        // 1. Văn bản nằm ngang chuẩn (0°)
+        val horiz = IntArray(w * h) { paper }
+        for (line in 0 until 14) {
+            val y = 45 + line * 24
+            drawRect(horiz, w, h, 35, y, w - 35, y + 7, ink)
+        }
+        val res0 = DocumentOrientationDetector.detectArgb(horiz, w, h)
+        println("[14_orient] Horizontal page -> suggested=${res0.suggestedRotationDeg}° conf=${res0.confidence}")
+        assertEquals("Trang chữ ngang chuẩn phải giữ nguyên 0°", 0, res0.suggestedRotationDeg)
+
+        // 2. Xoay trang 90° ngược chiều kim đồng hồ -> cần xoay +90° (hoặc 270°) để thẳng hàng ngang
+        val rotW = h
+        val rotH = w
+        val vert = IntArray(rotW * rotH) { paper }
+        for (y in 0 until h) {
+            for (x in 0 until w) {
+                // Xoay 90° CCW: (x, y) -> (y, w - 1 - x)
+                vert[(w - 1 - x) * rotW + y] = horiz[y * w + x]
+            }
+        }
+        val res90 = DocumentOrientationDetector.detectArgb(vert, rotW, rotH)
+        println("[14_orient] Rotated 90° page -> suggested=${res90.suggestedRotationDeg}° conf=${res90.confidence}")
+        assertTrue(
+            "Trang bị xoay 90° phải được phát hiện cần xoay 90° hoặc 270°, thực tế ${res90.suggestedRotationDeg}°",
+            res90.suggestedRotationDeg == 90 || res90.suggestedRotationDeg == 270
+        )
+    }
+
+    @Test
+    fun case15_narrowBookshelfStrip_rejectedByAspectGuard() {
+        val sw = 135
+        val sh = 180
+        val y = ByteArray(sw * sh) { 45.toByte() }
+        val uv = ByteArray(sw * sh) { 128.toByte() }
+        // Vẽ một dải sáng rất hẹp giống khe kệ sách / khung cửa dọc (rộng 22px, cao 140px -> aspect = 0.16 < 0.28)
+        for (py in 20..160) {
+            for (px in 56..78) {
+                y[py * sw + px] = 230.toByte()
+            }
+        }
+        val res = DocumentBoundaryDetector.detectFromYuvGrid(y, uv, uv, sw, sh, 480, 640)
+        assertFalse("Dải sáng hẹp (aspect < 0.28) giống kệ sách phải bị loại bỏ", res.isDetected)
+    }
 }

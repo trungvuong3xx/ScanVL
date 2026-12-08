@@ -25,10 +25,18 @@ jobs:
       - name: Setup Gradle (cache)
         uses: gradle/actions/setup-gradle@v4
 
-      - name: Build Release APK
+      - name: Ensure Android NDK & CMake 3.22.1
+        run: |
+          SDK_MGR="${ANDROID_SDK_ROOT:-$ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager"
+          if [ -x "$SDK_MGR" ]; then
+            yes | "$SDK_MGR" --licenses > /dev/null 2>&1 || true
+            "$SDK_MGR" "cmake;3.22.1" "ndk;26.1.10909125"
+          fi
+
+      - name: Run Unit Tests & Build Release APK
         run: |
           chmod +x ./gradlew
-          ./gradlew assembleRelease --no-daemon --stacktrace
+          ./gradlew testDebugUnitTest assembleRelease --no-daemon --stacktrace
 
       - name: Rename APK
         run: |

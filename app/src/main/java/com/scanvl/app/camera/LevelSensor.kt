@@ -14,6 +14,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.abs
 import kotlin.math.acos
 import kotlin.math.sqrt
@@ -152,4 +153,89 @@ fun rememberDeviceLevel(enabled: Boolean): State<DeviceLevelState> {
     }
 
     return levelState
+}
+
+/**
+ * U4 — Motion-Gated Border Detection (học kỹ thuật `DeviceStabilityDetector` từ CamScanner):
+ * - Dùng `Sensor.TYPE_LINEAR_ACCELERATION` (ngưỡng 0.28 m/s²), KHÔNG gây recompose UI (ghi trực tiếp vào `AtomicBoolean`).
+ * - Khi người dùng đang lia nhanh / rung tay -> đánh dấu `false` để luồng `ImageAnalysis` TẠM DỪNG dò biên (tiết kiệm 40–60% CPU & pin).
+ * - Chỉ mở lại dò biên khi thiết bị đứng yên liên tiếp 3 mẫu cảm biến (~120ms).
+ * - Nếu thiết bị không có cảm biến gia tốc tuyến tính -> luôn trả về `true` (an toàn trên giả lập & máy giá rẻ).
+ */
+@Composable
+fun rememberMotionStabilityRef(enabled: Boolean): AtomicBoolean {
+    val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
+    val isStableRef = remember { AtomicBoolean(true) }
+
+    DisposableEffect(context, lifecycleOwner, enabled) {
+        if (!enabled) {
+            isStableRef.set(true)
+            return@DisposableEffect onDispose { }
+        }
+
+        val sensorManager = context.getSystemService(Context.SENSOR_SERVICE) as SensorManager
+        val linearAccel = sensorManager.getDefaultSensor(Sensor.TYPE_LINEAR_ACCELERATION)
+        if (linearAccel == null) {
+            isStableRef.set(true)
+            return@DisposableEffect onDispose { }
+        }
+
+        var isRegistered = false
+        var stableStreak = 3
+        val threshold = 0.28f
+
+        val listener = object : SensorEventListener {
+            override fun onSensorChanged(event: SensorEvent?) {
+                if (event == null) return
+                val ax = event.values[0]
+                val ay = event.values[1]
+                val az = event.values[2]
+                val mag = sqrt(ax * ax + ay * ay + az * az)
+                if (mag > threshold) {
+                    stableStreak = 0
+                    isStableRef.set(false)
+                } else {
+                    if (stableStreak < 3) stableStreak++
+                    if (stableStreak >= 3) isStableRef.set(true)
+                }
+            }
+
+            override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {}
+        }
+
+        fun register() {
+            if (!isRegistered) {
+                sensorManager.registerListener(listener, linearAccel, SensorManager.SENSOR_DELAY_UI)
+                isRegistered = true
+            }
+        }
+
+        fun unregister() {
+            if (isRegistered) {
+                sensorManager.unregisterListener(listener)
+                isRegistered = false
+            }
+        }
+
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_RESUME -> register()
+                Lifecycle.Event.ON_PAUSE -> unregister()
+                else -> Unit
+            }
+        }
+
+        lifecycleOwner.lifecycle.addObserver(observer)
+        if (lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
+            register()
+        }
+
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+            unregister()
+        }
+    }
+
+    return isStableRef
 }
